@@ -26,8 +26,15 @@ use tracing::info;
 /// `invoice_held_at`, leaving the order eligible for the replay
 /// `crate::db::find_held_invoices` drives on restart.
 ///
-/// Not atomic: the check and the write are separate statements, so a cancel
-/// running concurrently on the main loop can still interleave. See #855.
+/// Atomic at the write: the read's two conditions are enforced again by the
+/// CAS below, so a cancel that lands between the read and the write leaves
+/// the row canceled and this flow a no-op instead of reviving a refunded
+/// trade. See #855.
+///
+/// What the CAS does not cover is the *stamp*: `update_order_event` picks the
+/// orderbook `created_at` before the CAS runs and publishes the event before
+/// it, so a concurrent cancel can still publish a competing revision. The
+/// stamping race is tracked separately.
 pub async fn hold_invoice_paid(
     hash: &str,
     request_id: Option<u64>,
@@ -172,15 +179,70 @@ pub async fn hold_invoice_paid(
     order.invoice_held_at = Timestamp::now().as_secs() as i64;
 
     // We publish a new replaceable kind nostr event with the status updated
-    // and update on local database the status and new event id
+    // and update on local database the status and new event id.
+    //
+    // The write is a compare-and-set on the same two conditions the read
+    // enforced, so a cancel that landed in between cannot be overwritten:
+    // `updated_order.update()` was `WHERE id = ?` and would have revived a
+    // canceled row (#855). This mirrors `release_action` in
+    // `src/app/release.rs`.
     let persisted = match crate::util::update_order_event(my_keys, status, &order).await {
-        Ok(updated_order) => match updated_order.update(pool).await {
-            Ok(_) => true,
-            Err(e) => {
-                tracing::error!(order_id = %order.id, "hold_invoice_paid: could not persist {status}: {e}");
-                false
+        Ok(updated_order) => {
+            // Columns this transition actually changes. `status`, the event id
+            // and the idempotency marker ride together; `taken_at` is the
+            // re-anchor `set_timestamp_now` applied on the AddInvoice branch
+            // above, and leaving it out would let a seller who stalled through
+            // `waiting-payment` eat the buyer's window.
+            let result = sqlx::query(
+                "UPDATE orders SET status = ?, event_id = ?, invoice_held_at = ?, \
+                     taken_at = ? \
+                 WHERE id = ? AND status IN (?, ?) AND invoice_held_at = 0",
+            )
+            .bind(&updated_order.status)
+            .bind(&updated_order.event_id)
+            .bind(updated_order.invoice_held_at)
+            .bind(updated_order.taken_at)
+            .bind(updated_order.id)
+            .bind(Status::WaitingPayment.to_string())
+            .bind(Status::WaitingBuyerInvoice.to_string())
+            .execute(pool)
+            .await;
+
+            match result {
+                Ok(done) if done.rows_affected() == 1 => true,
+                Ok(_) => {
+                    // The state moved under us between the read and the CAS:
+                    // a cancel, or a concurrent delivery of the same event.
+                    // The row is whoever wrote first; do not overwrite it and
+                    // do not tell either party the escrow advanced.
+                    tracing::warn!(
+                        order_id = %order.id,
+                        "hold_invoice_paid: order left the pre-payment window before the \
+                         transition was stored (CAS matched no row); not notifying"
+                    );
+                    // The transition event was already published above, before
+                    // the CAS ran, so relays now advertise a status the database
+                    // does not hold (e.g. `waiting-buyer-invoice` for an order
+                    // that is actually `canceled`). Put the winning state back
+                    // on Nostr, exactly as the other pre-trade CAS-miss paths
+                    // do (cancel.rs, admin_cancel.rs, take_sell.rs). Without
+                    // this the stale revision is never reconciled: the failed
+                    // publish queue only tracks relay failures, and an
+                    // accepted-but-superseded event is a silent success.
+                    crate::util::republish_winning_state_after_cas_miss(
+                        pool,
+                        my_keys,
+                        updated_order.id,
+                    )
+                    .await;
+                    return Ok(());
+                }
+                Err(e) => {
+                    tracing::error!(order_id = %order.id, "hold_invoice_paid: could not persist {status}: {e}");
+                    false
+                }
             }
-        },
+        }
         Err(e) => {
             tracing::error!(order_id = %order.id, "hold_invoice_paid: could not publish {status}: {e}");
             false
@@ -656,6 +718,207 @@ mod tests {
         assert_eq!(
             updated.invoice_held_at, 0,
             "no side effects on an order outside the pre-payment window"
+        );
+    }
+
+    /// #855: a cancel that commits between `hold_invoice_paid`'s eligibility
+    /// read and its write used to be silently overwritten. The write was
+    /// `UPDATE orders SET ... WHERE id = ?` with no status guard, so the row
+    /// came back to `waiting-buyer-invoice` and the buyer was told to send
+    /// fiat against an escrow that had already been refunded.
+    ///
+    /// The interleaving is forced, not raced: SQLite has one writer, so
+    /// holding the write lock on a second connection parks the CAS until that
+    /// connection commits the cancel. The read still succeeds with the
+    /// pre-cancel row, which is exactly the window #855 describes.
+    #[tokio::test]
+    async fn hold_invoice_paid_converges_when_a_cancel_lands_before_the_write() {
+        init_global_settings();
+        let pool = create_migrated_pool().await;
+        let hash = "9a".repeat(32);
+        let buyer = create_test_keys().public_key().to_string();
+        let seller = create_test_keys().public_key().to_string();
+        let master_buyer = create_test_keys().public_key().to_string();
+
+        // `waiting-payment` with no buyer invoice: the AddInvoice branch, the
+        // one whose notification would tell the buyer to send fiat.
+        let order = insert_order_with_hash(
+            &pool,
+            &hash,
+            Status::WaitingPayment,
+            None,
+            Some(buyer),
+            Some(seller),
+            Some(master_buyer),
+        )
+        .await;
+
+        // Taken before the flow runs so the single write lock is not what the
+        // pool is waiting on.
+        let mut cancel_conn = pool.acquire().await.unwrap();
+
+        // Hold the write lock across `hold_invoice_paid`.
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *cancel_conn)
+            .await
+            .unwrap();
+
+        let flow_pool = pool.clone();
+        let flow_hash = hash.clone();
+        // Parks on the write lock until the cancel commits.
+        let mut in_flight = tokio::spawn(async move {
+            hold_invoice_paid(&flow_hash, None, &flow_pool, &create_test_keys()).await
+        });
+
+        // Let the flow finish its read and reach the write. It cannot
+        // complete: the write lock is held, so this only advances the flow up
+        // to its blocked statement.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        // The concurrent cancel commits.
+        sqlx::query("UPDATE orders SET status = ? WHERE id = ?")
+            .bind(Status::Canceled.to_string())
+            .bind(order.id)
+            .execute(&mut *cancel_conn)
+            .await
+            .unwrap();
+        sqlx::query("COMMIT")
+            .execute(&mut *cancel_conn)
+            .await
+            .unwrap();
+
+        let result = in_flight.await.unwrap();
+        assert!(
+            result.is_ok(),
+            "a lost CAS converges quietly, it is not an error: {result:?}"
+        );
+
+        let stored = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
+        assert_eq!(
+            stored.status,
+            Status::Canceled.to_string(),
+            "the cancel must survive: the CAS may not revive a refunded trade"
+        );
+        assert_eq!(
+            stored.invoice_held_at, 0,
+            "a transition that did not land must not stamp the idempotency marker"
+        );
+
+        let queued = queued_actions_for(order.id).await;
+        assert!(
+            !queued.contains(&Action::AddInvoice),
+            "no buyer invoice may be requested for a canceled trade, got {queued:?}"
+        );
+        assert!(
+            !queued.contains(&Action::WaitingBuyerInvoice),
+            "the seller must not be told to wait for an invoice on a canceled trade, got {queued:?}"
+        );
+        assert!(
+            queued.is_empty(),
+            "no notification at all for a transition that did not land, got {queued:?}"
+        );
+    }
+
+    /// #855, orderbook half: the transition event is published *before* the
+    /// CAS runs, so a CAS miss would leave relays advertising a status the
+    /// database does not hold. This is the same hazard `cancel.rs`,
+    /// `admin_cancel.rs`, `take_sell.rs` and the pretrade-take path already
+    /// repair via `republish_winning_state_after_cas_miss`; this flow was the
+    /// one CAS-miss site that never did.
+    ///
+    /// The stamp never ties: `stamp_orderbook_event` bumps each revision's
+    /// `created_at` strictly past the previous one for the same order, so the
+    /// repair (stamped later) always out-orders the superseded event. What
+    /// convergence actually needs is for the repair to be *attempted* on a
+    /// miss, which is what the counter below observes without needing a relay.
+    ///
+    /// The interleaving is forced, not timed: a second connection holds the
+    /// SQLite write lock across `hold_invoice_paid`, so its read sees the
+    /// pre-cancel row and its CAS parks. The cancel commits first and wins.
+    #[tokio::test]
+    async fn hold_invoice_paid_repairs_the_orderbook_on_a_cas_miss() {
+        init_global_settings();
+        let pool = create_migrated_pool().await;
+        let hash = "8b".repeat(32);
+        let buyer = create_test_keys().public_key().to_string();
+        let seller = create_test_keys().public_key().to_string();
+        let master_buyer = create_test_keys().public_key().to_string();
+
+        // `waiting-payment` with no buyer invoice: the AddInvoice branch, the
+        // one whose event advertises "seller paid, buyer must invoice".
+        let order = insert_order_with_hash(
+            &pool,
+            &hash,
+            Status::WaitingPayment,
+            None,
+            Some(buyer),
+            Some(seller),
+            Some(master_buyer),
+        )
+        .await;
+
+        // Generations are process-global and the other tests in this module
+        // stamp concurrently, so the assertion below is a delta.
+        let before = crate::util::orderbook_stamp_count();
+
+        let mut cancel_conn = pool.acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *cancel_conn)
+            .await
+            .unwrap();
+
+        let flow_pool = pool.clone();
+        let flow_hash = hash.clone();
+        let mut in_flight = tokio::spawn(async move {
+            hold_invoice_paid(&flow_hash, None, &flow_pool, &create_test_keys()).await
+        });
+
+        // Advance the flow up to its blocked CAS. It cannot complete while the
+        // write lock is held, so this cannot race the assertions below.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        sqlx::query("UPDATE orders SET status = ? WHERE id = ?")
+            .bind(Status::Canceled.to_string())
+            .bind(order.id)
+            .execute(&mut *cancel_conn)
+            .await
+            .unwrap();
+        sqlx::query("COMMIT")
+            .execute(&mut *cancel_conn)
+            .await
+            .unwrap();
+
+        let result = in_flight.await.unwrap();
+        assert!(result.is_ok(), "lost CAS must converge, not error: {result:?}");
+
+        let stored = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
+        assert_eq!(
+            stored.status,
+            Status::Canceled.to_string(),
+            "database must keep the cancel"
+        );
+
+        // The repair republishes the *winning* state, so at least one further
+        // revision is stamped past the canceled transition. Without the fix
+        // nothing is stamped here at all.
+        let after = crate::util::orderbook_stamp_count();
+        assert!(
+            after > before,
+            "a CAS miss must republish the winning orderbook state \
+             (stamps went from {before} to {after})"
+        );
+
+        // And the repair must advertise the winner, not the loser.
+        assert_eq!(
+            stored.get_order_status().unwrap(),
+            Status::Canceled,
+            "the republished status must be the one that actually won"
+        );
+
+        let queued = queued_actions_for(order.id).await;
+        assert!(
+            queued.is_empty(),
+            "no transition message may be sent for a CAS miss, got {queued:?}"
         );
     }
 

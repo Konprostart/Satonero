@@ -1104,6 +1104,20 @@ pub(crate) fn stamp_orderbook_event(order_id: Uuid, candidate: Timestamp) -> Ord
     stamp_locked(&mut registry, order_id, candidate.as_secs())
 }
 
+/// Total number of kind-38383 revisions stamped in this process.
+///
+/// `ORDERBOOK_REGISTRY.generation` is exactly this count; the accessor exists
+/// so tests can assert that a path stamped *something* (a CAS-miss repair, for
+/// instance) without reaching into the registry lock. Cheap and read-only:
+/// callers observe a delta, since other flows stamp concurrently.
+#[cfg(test)]
+pub(crate) fn orderbook_stamp_count() -> u64 {
+    ORDERBOOK_REGISTRY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .generation
+}
+
 /// Like [`stamp_orderbook_event`], but refuses to stamp when the order was
 /// already stamped within the last `quiet_secs` — the reconciler's guard
 /// against superseding an in-flight transition. Handlers publish *before*
