@@ -766,7 +766,7 @@ mod tests {
         let flow_pool = pool.clone();
         let flow_hash = hash.clone();
         // Parks on the write lock until the cancel commits.
-        let mut in_flight = tokio::spawn(async move {
+        let in_flight = tokio::spawn(async move {
             hold_invoice_paid(&flow_hash, None, &flow_pool, &create_test_keys()).await
         });
 
@@ -869,7 +869,7 @@ mod tests {
 
         let flow_pool = pool.clone();
         let flow_hash = hash.clone();
-        let mut in_flight = tokio::spawn(async move {
+        let in_flight = tokio::spawn(async move {
             hold_invoice_paid(&flow_hash, None, &flow_pool, &create_test_keys()).await
         });
 
@@ -889,7 +889,10 @@ mod tests {
             .unwrap();
 
         let result = in_flight.await.unwrap();
-        assert!(result.is_ok(), "lost CAS must converge, not error: {result:?}");
+        assert!(
+            result.is_ok(),
+            "lost CAS must converge, not error: {result:?}"
+        );
 
         let stored = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
         assert_eq!(
