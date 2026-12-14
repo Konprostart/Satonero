@@ -1299,4 +1299,308 @@ mod tests {
             assert_eq!(timestamp_u64, timestamp_i64 as u64);
         }
     }
+
+    // ---- settlement recovery -------------------------------------------
+    //
+    // These tests pin the recovery implemented for the crash window between
+    // LND's SettleInvoice and the SQLite transition. The regtest scenario that
+    // proved the bug: order stuck in `fiat-sent`, hold_settled_at = 0, payout
+    // never sent; `find_inflight_payouts` requires status = settled-hold-invoice
+    // AND a payout hash, so nothing picked it up.
+
+    /// A real regtest invoice, reused from the `lightning::invoice` fixtures -
+    /// the payout hash path needs a decodable bolt11, not a fake string.
+    const REGTEST_PAYOUT_INVOICE: &str = "lnbcrt500u1p3lzwdzpp5t9kgwgwd07y2lrwdscdnkqu4scrcgpm5pt9uwx0rxn5rxawlxlvqdqqcqzpgxqyz5vqsp5a6k7syfxeg8jy63rteywwjla5rrg2pvhedx8ajr2ltm4seydhsqq9qyyssq0n2uwlumsx4d0mtjm8tp7jw3y4da6p6z9gyyjac0d9xugf72lhh4snxpugek6n83geafue9ndgrhuhzk98xcecu2t3z56ut35mkammsqscqp0n";
+
+    /// The payout hash `dispatch_payout` would compute for this invoice.
+    fn expected_payout_hash() -> String {
+        let inv = crate::lightning::invoice::decode_invoice(REGTEST_PAYOUT_INVOICE).unwrap();
+        crate::util::bytes_to_string(inv.payment_hash().as_ref())
+    }
+
+    /// Insert a `fiat-sent` order carrying a decodable buyer invoice, which is
+    /// the state a crash between LND settle and the DB write leaves behind.
+    async fn insert_fiat_sent_with_invoice(
+        pool: &SqlitePool,
+        hash: &str,
+        status: Status,
+    ) -> Order {
+        let buyer = create_test_keys().public_key().to_string();
+        let seller = create_test_keys().public_key().to_string();
+        let master_buyer = create_test_keys().public_key().to_string();
+        let order = insert_order_with_hash(
+            pool,
+            hash,
+            status,
+            Some(REGTEST_PAYOUT_INVOICE.to_string()),
+            Some(buyer),
+            Some(seller),
+            Some(master_buyer),
+        )
+        .await;
+        order
+    }
+
+    /// The whole point: after the recovery CAS the order must carry the payout
+    /// hash so `find_inflight_payouts` sees it.
+    #[tokio::test]
+    async fn hold_invoice_settlement_resumes_fiat_sent_order() {
+        init_global_settings();
+        let pool = create_migrated_pool().await;
+        let hash = "1a".repeat(32);
+        let order = insert_fiat_sent_with_invoice(&pool, &hash, Status::FiatSent).await;
+
+        let result = hold_invoice_settlement(&hash, &pool, None, &create_test_keys()).await;
+        assert!(result.is_ok(), "recovery must succeed: {result:?}");
+
+        let updated = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
+        assert_eq!(
+            updated.status,
+            Status::SettledHoldInvoice.to_string(),
+            "a fiat-sent order the daemon missed must be moved on by recovery"
+        );
+        assert!(updated.hold_settled_at > 0, "escrow settlement must be stamped");
+        assert_eq!(
+            updated.payout_payment_hash.as_deref(),
+            Some(expected_payout_hash().as_str()),
+            "the payout hash must be the one dispatch_payout would compute"
+        );
+        assert_eq!(updated.id, order.id);
+    }
+
+    /// LND replays SETTLED on every resubscribe; a second delivery must not
+    /// touch the row again (the CAS matches zero rows).
+    #[tokio::test]
+    async fn hold_invoice_settlement_is_idempotent() {
+        init_global_settings();
+        let pool = create_migrated_pool().await;
+        let hash = "2b".repeat(32);
+        let _order = insert_fiat_sent_with_invoice(&pool, &hash, Status::FiatSent).await;
+
+        assert!(hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
+            .await
+            .is_ok());
+        let first = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
+
+        // The replay LND delivers on a resubscribe.
+        assert!(hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
+            .await
+            .is_ok());
+        let second = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
+
+        assert_eq!(first.status, second.status);
+        assert_eq!(
+            first.hold_settled_at, second.hold_settled_at,
+            "a replay must not re-stamp the settlement time"
+        );
+        assert_eq!(first.payout_payment_hash, second.payout_payment_hash);
+    }
+
+    /// Terminal orders are not resumed - a settled/canceled trade that LND
+    /// somehow reports without the flag must stay put.
+    #[tokio::test]
+    async fn hold_invoice_settlement_skips_success_and_canceled() {
+        init_global_settings();
+        let pool = create_migrated_pool().await;
+
+        for status in [Status::Success, Status::Canceled] {
+            let hash = format!("{}{}", "3c".repeat(16), "00".repeat(16));
+            let _order = insert_fiat_sent_with_invoice(&pool, &hash, status).await;
+
+            assert!(hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
+                .await
+                .is_ok());
+
+            let updated = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
+            assert_eq!(
+                updated.status,
+                status.to_string(),
+                "terminal status {status} must not be revived by recovery"
+            );
+            assert_eq!(updated.hold_settled_at, 0);
+            assert!(updated.payout_payment_hash.is_none());
+        }
+    }
+
+    /// A disputed order is resumed only when the escrow is genuinely settled
+    /// (hold_settled_at = 0, meaning recovery is arriving from fiat-sent).
+    /// When the dispute is already past that point, the CAS must not match.
+    #[tokio::test]
+    async fn hold_invoice_settlement_skips_dispute_when_not_settled() {
+        init_global_settings();
+        let pool = create_migrated_pool().await;
+        let hash = "4d".repeat(32);
+        let _order = insert_fiat_sent_with_invoice(&pool, &hash, Status::Dispute).await;
+
+        // First recovery from dispute: hold_settled_at is 0, so the CAS matches.
+        assert!(hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
+            .await
+            .is_ok());
+        let after_first = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
+        assert_eq!(after_first.status, Status::SettledHoldInvoice.to_string());
+        assert!(after_first.hold_settled_at > 0);
+
+        // A second recovery must not match - the CAS is spent.
+        assert!(hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
+            .await
+            .is_ok());
+        let after_second = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
+        assert_eq!(
+            after_second.hold_settled_at, after_first.hold_settled_at,
+            "dispute recovery must settle exactly once"
+        );
+    }
+
+    /// Status + hold_settled_at + payout hash land in one statement - verified
+    /// by the row after the call: all three changed together from the
+    /// pre-recovery snapshot.
+    #[tokio::test]
+    async fn hold_invoice_settlement_sets_payout_hash_atomically() {
+        init_global_settings();
+        let pool = create_migrated_pool().await;
+        let hash = "5e".repeat(32);
+        let _order = insert_fiat_sent_with_invoice(&pool, &hash, Status::FiatSent).await;
+
+        let before = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
+        assert_eq!(before.status, Status::FiatSent.to_string());
+        assert_eq!(before.hold_settled_at, 0);
+        assert!(before.payout_payment_hash.is_none());
+
+        assert!(hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
+            .await
+            .is_ok());
+
+        let after = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
+        assert_eq!(after.status, Status::SettledHoldInvoice.to_string());
+        assert!(after.hold_settled_at > 0);
+        assert_eq!(
+            after.payout_payment_hash.as_deref(),
+            Some(expected_payout_hash().as_str())
+        );
+
+        // No half-written state is possible: a second call touches nothing.
+        let snapshot = after.clone();
+        assert!(hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
+            .await
+            .is_ok());
+        let again = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
+        assert_eq!(again.status, snapshot.status);
+        assert_eq!(again.hold_settled_at, snapshot.hold_settled_at);
+        assert_eq!(again.payout_payment_hash, snapshot.payout_payment_hash);
+    }
+
+    /// Recovery must tell the buyer the escrow is released AND must be visible
+    /// to the scheduler even when it cannot pay inline (ctx is None on restart).
+    #[tokio::test]
+    async fn hold_invoice_settlement_queues_released_and_do_payment() {
+        init_global_settings();
+        let pool = create_migrated_pool().await;
+        let hash = "6f".repeat(32);
+        let order = insert_fiat_sent_with_invoice(&pool, &hash, Status::FiatSent).await;
+
+        assert!(hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
+            .await
+            .is_ok());
+
+        let queued = queued_actions_for(order.id).await;
+        assert!(
+            queued.contains(&Action::Released),
+            "the buyer must be told the seller released, got {queued:?}"
+        );
+
+        // ctx is None on restart (`main.rs` passes None): `do_payment` is not
+        // called here, but the payout hash the CAS wrote makes the order
+        // visible to `find_inflight_payouts` on the next scheduler tick.
+        let updated = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
+        assert_eq!(updated.status, Status::SettledHoldInvoice.to_string());
+        assert!(updated.payout_payment_hash.is_some());
+
+        let inflight = crate::db::find_inflight_payouts(&pool, i64::MAX).await.unwrap();
+        assert!(
+            inflight.iter().any(|(id, _, _)| *id == order.id),
+            "the order must be reconcilable after the recovery CAS, got {inflight:?}"
+        );
+    }
+
+    /// A manual release and recovery racing for the same order: only one may
+    /// win the status transition, the other must not pay a second time.
+    #[tokio::test]
+    async fn concurrent_release_and_recovery_only_one_wins() {
+        init_global_settings();
+        let pool = create_migrated_pool().await;
+        let hash = "70".repeat(32);
+        let order = insert_fiat_sent_with_invoice(&pool, &hash, Status::FiatSent).await;
+
+        // The manual release wins: it transitions the row first, the same way
+        // `release_action` does with its own CAS.
+        let released = sqlx::query(
+            "UPDATE orders SET status = ?, hold_settled_at = ? \
+             WHERE id = ? AND status IN (?, ?) AND hold_settled_at = 0",
+        )
+        .bind(Status::SettledHoldInvoice.to_string())
+        .bind(Timestamp::now().as_secs() as i64)
+        .bind(order.id)
+        .bind(Status::FiatSent.to_string())
+        .bind(Status::Dispute.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(released.rows_affected(), 1);
+
+        let stamped = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
+
+        // Recovery now runs. Its CAS matches zero rows.
+        assert!(hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
+            .await
+            .is_ok());
+
+        let after = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
+        assert_eq!(
+            after.hold_settled_at, stamped.hold_settled_at,
+            "recovery must not re-stamp a release that already happened"
+        );
+        assert_eq!(
+            after.status, stamped.status,
+            "recovery must not overwrite the winner"
+        );
+
+        // And no Released notice: the loser does not notify.
+        let queued = queued_actions_for(order.id).await;
+        assert!(
+            !queued.contains(&Action::Released),
+            "losing recovery must not send Released, got {queued:?}"
+        );
+    }
+
+    /// After the CAS but before `do_payment`, the scheduler must still find
+    /// the order; `find_inflight_payouts` is the only thing that can finish it.
+    #[tokio::test]
+    async fn recovery_after_cas_before_payout_reconciles() {
+        init_global_settings();
+        let pool = create_migrated_pool().await;
+        let hash = "81".repeat(32);
+        let order = insert_fiat_sent_with_invoice(&pool, &hash, Status::FiatSent).await;
+
+        // ctx is None, exactly like the restart path in main.rs.
+        assert!(hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
+            .await
+            .is_ok());
+
+        let updated = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
+        assert_eq!(updated.status, Status::SettledHoldInvoice.to_string());
+        assert!(updated.hold_settled_at > 0);
+        assert_eq!(
+            updated.payout_payment_hash.as_deref(),
+            Some(expected_payout_hash().as_str())
+        );
+
+        // The reconcile query must see it. claimed_before = now means a claim
+        // just written (payout_claimed_at IS NULL here) is still eligible.
+        let inflight = crate::db::find_inflight_payouts(&pool, i64::MAX).await.unwrap();
+        assert!(
+            inflight.iter().any(|(id, h, _)| *id == order.id
+                && h == &expected_payout_hash()),
+            "the recovered order must be visible to reconcile, got {inflight:?}"
+        );
+    }
 }
