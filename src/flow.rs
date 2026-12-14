@@ -1312,6 +1312,22 @@ mod tests {
     /// the payout hash path needs a decodable bolt11, not a fake string.
     const REGTEST_PAYOUT_INVOICE: &str = "lnbcrt500u1p3lzwdzpp5t9kgwgwd07y2lrwdscdnkqu4scrcgpm5pt9uwx0rxn5rxawlxlvqdqqcqzpgxqyz5vqsp5a6k7syfxeg8jy63rteywwjla5rrg2pvhedx8ajr2ltm4seydhsqq9qyyssq0n2uwlumsx4d0mtjm8tp7jw3y4da6p6z9gyyjac0d9xugf72lhh4snxpugek6n83geafue9ndgrhuhzk98xcecu2t3z56ut35mkammsqscqp0n";
 
+    /// The two settlement columns that `Order` (mostro-core) does not carry.
+    ///
+    /// `dispatch_payout` and `release_action` only ever write them (SQL
+    /// UPDATE ... SET), so they are read here straight from the table rather
+    /// than through the struct - which is why the earlier version of these
+    /// tests failed to compile.
+    async fn settlement_columns(pool: &SqlitePool, order_id: uuid::Uuid) -> (i64, Option<String>) {
+        sqlx::query_as::<_, (i64, Option<String>)>(
+            "SELECT hold_settled_at, payout_payment_hash FROM orders WHERE id = ?1",
+        )
+        .bind(order_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
     /// The payout hash `dispatch_payout` would compute for this invoice.
     fn expected_payout_hash() -> String {
         let inv = crate::lightning::invoice::decode_invoice(REGTEST_PAYOUT_INVOICE).unwrap();
@@ -1359,9 +1375,10 @@ mod tests {
             Status::SettledHoldInvoice.to_string(),
             "a fiat-sent order the daemon missed must be moved on by recovery"
         );
-        assert!(updated.hold_settled_at > 0, "escrow settlement must be stamped");
+        let (held_at, payout_hash) = settlement_columns(&pool, order.id).await;
+        assert!(held_at > 0, "escrow settlement must be stamped");
         assert_eq!(
-            updated.payout_payment_hash.as_deref(),
+            payout_hash.as_deref(),
             Some(expected_payout_hash().as_str()),
             "the payout hash must be the one dispatch_payout would compute"
         );
@@ -1377,23 +1394,34 @@ mod tests {
         let hash = "2b".repeat(32);
         let _order = insert_fiat_sent_with_invoice(&pool, &hash, Status::FiatSent).await;
 
-        assert!(hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
-            .await
-            .is_ok());
+        assert!(
+            hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
+                .await
+                .is_ok()
+        );
         let first = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
+        let (first_held, first_hash) = settlement_columns(&pool, _order.id).await;
+        assert!(first_held > 0, "the settlement must have been stamped");
+        assert_eq!(
+            first_hash.as_deref(),
+            Some(expected_payout_hash().as_str())
+        );
 
         // The replay LND delivers on a resubscribe.
-        assert!(hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
-            .await
-            .is_ok());
+        assert!(
+            hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
+                .await
+                .is_ok()
+        );
         let second = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
+        let (second_held, second_hash) = settlement_columns(&pool, _order.id).await;
 
         assert_eq!(first.status, second.status);
         assert_eq!(
-            first.hold_settled_at, second.hold_settled_at,
+            first_held, second_held,
             "a replay must not re-stamp the settlement time"
         );
-        assert_eq!(first.payout_payment_hash, second.payout_payment_hash);
+        assert_eq!(first_hash, second_hash);
     }
 
     /// Terminal orders are not resumed - a settled/canceled trade that LND
@@ -1407,9 +1435,11 @@ mod tests {
             let hash = format!("{}{}", "3c".repeat(16), "00".repeat(16));
             let _order = insert_fiat_sent_with_invoice(&pool, &hash, status).await;
 
-            assert!(hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
-                .await
-                .is_ok());
+            assert!(
+                hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
+                    .await
+                    .is_ok()
+            );
 
             let updated = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
             assert_eq!(
@@ -1417,8 +1447,9 @@ mod tests {
                 status.to_string(),
                 "terminal status {status} must not be revived by recovery"
             );
-            assert_eq!(updated.hold_settled_at, 0);
-            assert!(updated.payout_payment_hash.is_none());
+            let (held_at, payout_hash) = settlement_columns(&pool, _order.id).await;
+            assert_eq!(held_at, 0);
+            assert!(payout_hash.is_none());
         }
     }
 
@@ -1433,22 +1464,29 @@ mod tests {
         let _order = insert_fiat_sent_with_invoice(&pool, &hash, Status::Dispute).await;
 
         // First recovery from dispute: hold_settled_at is 0, so the CAS matches.
-        assert!(hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
-            .await
-            .is_ok());
+        assert!(
+            hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
+                .await
+                .is_ok()
+        );
         let after_first = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
         assert_eq!(after_first.status, Status::SettledHoldInvoice.to_string());
-        assert!(after_first.hold_settled_at > 0);
+        let (first_held, _) = settlement_columns(&pool, _order.id).await;
+        assert!(first_held > 0);
 
         // A second recovery must not match - the CAS is spent.
-        assert!(hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
-            .await
-            .is_ok());
+        assert!(
+            hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
+                .await
+                .is_ok()
+        );
         let after_second = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
+        let (second_held, _) = settlement_columns(&pool, _order.id).await;
         assert_eq!(
-            after_second.hold_settled_at, after_first.hold_settled_at,
+            second_held, first_held,
             "dispute recovery must settle exactly once"
         );
+        assert_eq!(after_second.status, after_first.status);
     }
 
     /// Status + hold_settled_at + payout hash land in one statement - verified
@@ -1463,30 +1501,33 @@ mod tests {
 
         let before = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
         assert_eq!(before.status, Status::FiatSent.to_string());
-        assert_eq!(before.hold_settled_at, 0);
-        assert!(before.payout_payment_hash.is_none());
+        let (before_held, before_hash) = settlement_columns(&pool, _order.id).await;
+        assert_eq!(before_held, 0);
+        assert!(before_hash.is_none());
 
-        assert!(hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
-            .await
-            .is_ok());
+        assert!(
+            hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
+                .await
+                .is_ok()
+        );
 
         let after = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
         assert_eq!(after.status, Status::SettledHoldInvoice.to_string());
-        assert!(after.hold_settled_at > 0);
-        assert_eq!(
-            after.payout_payment_hash.as_deref(),
-            Some(expected_payout_hash().as_str())
-        );
+        let (after_held, after_hash) = settlement_columns(&pool, _order.id).await;
+        assert!(after_held > 0);
+        assert_eq!(after_hash.as_deref(), Some(expected_payout_hash().as_str()));
 
         // No half-written state is possible: a second call touches nothing.
-        let snapshot = after.clone();
-        assert!(hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
-            .await
-            .is_ok());
+        assert!(
+            hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
+                .await
+                .is_ok()
+        );
         let again = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
-        assert_eq!(again.status, snapshot.status);
-        assert_eq!(again.hold_settled_at, snapshot.hold_settled_at);
-        assert_eq!(again.payout_payment_hash, snapshot.payout_payment_hash);
+        let (again_held, again_hash) = settlement_columns(&pool, _order.id).await;
+        assert_eq!(again.status, after.status);
+        assert_eq!(again_held, after_held);
+        assert_eq!(again_hash, after_hash);
     }
 
     /// Recovery must tell the buyer the escrow is released AND must be visible
@@ -1498,9 +1539,11 @@ mod tests {
         let hash = "6f".repeat(32);
         let order = insert_fiat_sent_with_invoice(&pool, &hash, Status::FiatSent).await;
 
-        assert!(hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
-            .await
-            .is_ok());
+        assert!(
+            hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
+                .await
+                .is_ok()
+        );
 
         let queued = queued_actions_for(order.id).await;
         assert!(
@@ -1513,7 +1556,8 @@ mod tests {
         // visible to `find_inflight_payouts` on the next scheduler tick.
         let updated = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
         assert_eq!(updated.status, Status::SettledHoldInvoice.to_string());
-        assert!(updated.payout_payment_hash.is_some());
+        let (_, payout_hash) = settlement_columns(&pool, order.id).await;
+        assert!(payout_hash.is_some());
 
         let inflight = crate::db::find_inflight_payouts(&pool, i64::MAX).await.unwrap();
         assert!(
@@ -1548,16 +1592,24 @@ mod tests {
         assert_eq!(released.rows_affected(), 1);
 
         let stamped = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
+        let (stamped_held, stamped_hash) = settlement_columns(&pool, order.id).await;
 
         // Recovery now runs. Its CAS matches zero rows.
-        assert!(hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
-            .await
-            .is_ok());
+        assert!(
+            hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
+                .await
+                .is_ok()
+        );
 
         let after = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
+        let (after_held, after_hash) = settlement_columns(&pool, order.id).await;
         assert_eq!(
-            after.hold_settled_at, stamped.hold_settled_at,
+            after_held, stamped_held,
             "recovery must not re-stamp a release that already happened"
+        );
+        assert_eq!(
+            after_hash, stamped_hash,
+            "recovery must not overwrite the winner's payout hash"
         );
         assert_eq!(
             after.status, stamped.status,
@@ -1582,15 +1634,18 @@ mod tests {
         let order = insert_fiat_sent_with_invoice(&pool, &hash, Status::FiatSent).await;
 
         // ctx is None, exactly like the restart path in main.rs.
-        assert!(hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
-            .await
-            .is_ok());
+        assert!(
+            hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
+                .await
+                .is_ok()
+        );
 
         let updated = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
         assert_eq!(updated.status, Status::SettledHoldInvoice.to_string());
-        assert!(updated.hold_settled_at > 0);
+        let (held_at, payout_hash) = settlement_columns(&pool, order.id).await;
+        assert!(held_at > 0);
         assert_eq!(
-            updated.payout_payment_hash.as_deref(),
+            payout_hash.as_deref(),
             Some(expected_payout_hash().as_str())
         );
 
