@@ -984,7 +984,10 @@ mod tests {
     /// and the daemon would settle against an attacker's invoice.
     #[test]
     fn lnurl_scheme_allowed_requires_https_on_clearnet() {
-        let _guard = LNURL_HOST_POLICY_TEST_LOCK.try_lock();
+        let _lock = AllowPrivateLnurlHostsGuard::lock_policy_sync();
+        let _guard = AllowPrivateLnurlHostsGuard {
+            previous: ALLOW_PRIVATE_LNURL_HOSTS.swap(false, Ordering::SeqCst),
+        };
 
         let https = Url::parse("https://pay.example.com/lnurlp/alice").unwrap();
         assert!(lnurl_scheme_allowed(&https), "https on clearnet must pass");
@@ -1000,15 +1003,26 @@ mod tests {
     /// transport, and onion services routinely serve plain HTTP.
     #[test]
     fn lnurl_scheme_allows_http_on_onion() {
-        let _guard = LNURL_HOST_POLICY_TEST_LOCK.try_lock();
+        let _lock = AllowPrivateLnurlHostsGuard::lock_policy_sync();
+        let _guard = AllowPrivateLnurlHostsGuard {
+            previous: ALLOW_PRIVATE_LNURL_HOSTS.swap(false, Ordering::SeqCst),
+        };
         let onion = Url::parse("http://abcd.onion/lnurlp/alice").unwrap();
         assert!(lnurl_scheme_allowed(&onion));
     }
 
     /// The test flag lifts the HTTPS floor **only** for local hosts.
+    ///
+    /// The flag is process-global, so this takes the policy lock like the
+    /// other flag-sensitive tests and pins it to `false` first: a parallel
+    /// test that enabled it would otherwise make the "no flag" case pass for
+    /// the wrong reason.
     #[test]
     fn lnurl_scheme_test_guard_only_lifts_local_hosts() {
-        let _guard = LNURL_HOST_POLICY_TEST_LOCK.try_lock();
+        let _lock = AllowPrivateLnurlHostsGuard::lock_policy_sync();
+        let _guard = AllowPrivateLnurlHostsGuard {
+            previous: ALLOW_PRIVATE_LNURL_HOSTS.swap(false, Ordering::SeqCst),
+        };
         let local = Url::parse("http://127.0.0.1:8080/lnurlp/alice").unwrap();
         let public = Url::parse("http://pay.example.com/lnurlp/alice").unwrap();
 
@@ -1030,7 +1044,10 @@ mod tests {
     /// Any other scheme is refused outright.
     #[test]
     fn lnurl_scheme_allowed_rejects_other_schemes() {
-        let _guard = LNURL_HOST_POLICY_TEST_LOCK.try_lock();
+        let _lock = AllowPrivateLnurlHostsGuard::lock_policy_sync();
+        let _guard = AllowPrivateLnurlHostsGuard {
+            previous: ALLOW_PRIVATE_LNURL_HOSTS.swap(false, Ordering::SeqCst),
+        };
         for raw in [
             "ftp://example.com/x",
             "file:///etc/passwd",
