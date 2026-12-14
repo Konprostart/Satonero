@@ -859,9 +859,11 @@ mod tests {
         let hash = "dd".repeat(32);
         insert_order_with_hash(&pool, &hash, Status::Active, None, None, None, None).await;
 
-        assert!(hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
-            .await
-            .is_ok());
+        assert!(
+            hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
+                .await
+                .is_ok()
+        );
         assert!(hold_invoice_canceled(&hash, &pool, &create_test_keys())
             .await
             .is_ok());
