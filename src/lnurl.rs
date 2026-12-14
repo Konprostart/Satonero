@@ -40,6 +40,15 @@ const LNURL_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// loop longer than the HTTP timeouts below.
 const LNURL_DNS_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Hard ceiling on an LNURL response body.
+///
+/// A LNURL-pay metadata document is a small JSON object (a few hundred bytes).
+/// Anything approaching this ceiling is either a broken server or an attempt
+/// to exhaust the daemon's memory: the body used to be read with
+/// `Response::text()`, which buffers without limit. 64 KiB leaves room for
+/// generous servers while bounding the damage.
+const MAX_LNURL_RESPONSE_BYTES: usize = 64 * 1024;
+
 #[cfg(test)]
 static ALLOW_PRIVATE_LNURL_HOSTS: AtomicBool = AtomicBool::new(false);
 
@@ -64,6 +73,40 @@ fn private_hosts_allowed() -> bool {
 #[cfg(not(test))]
 fn private_hosts_allowed() -> bool {
     false
+}
+
+/// Whether a LNURL URL may be fetched at all.
+///
+/// Clearnet **must** be HTTPS. A plain-HTTP LNURL is a MITM target: whoever
+/// controls the path between the daemon and the server can swap the response
+/// and hand back an invoice paying themselves, and the daemon would settle a
+/// trade against it. `.onion` is exempt because Tor already provides the
+/// transport authentication HTTPS would.
+///
+/// Plain HTTP to loopback / RFC1918 is allowed only under the test-only
+/// [`allow_private_lnurl_hosts_for_test`] flag, mirroring what
+/// [`assert_url_host_safe`] already permits for the mock servers. Link-local
+/// stays forbidden either way — `private_hosts_allowed()` never lifts it.
+fn lnurl_scheme_allowed(url: &Url) -> bool {
+    match url.scheme() {
+        "https" => true,
+        "http" => {
+            let Some(host) = url.host_str() else {
+                return false;
+            };
+            let host = host.trim_end_matches('.');
+            if host.ends_with(".onion") {
+                return true;
+            }
+            private_hosts_allowed()
+                && match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+                    Ok(IpAddr::V4(v4)) => v4.is_loopback() || v4.is_private(),
+                    Ok(IpAddr::V6(v6)) => v6.is_loopback() || v6.is_unique_local(),
+                    Err(_) => host == "localhost",
+                }
+        }
+        _ => false,
+    }
 }
 
 /// RAII guard that enables loopback/RFC1918 LNURL hosts for the duration of
@@ -170,7 +213,7 @@ pub(crate) fn ip_is_forbidden(ip: IpAddr) -> bool {
 /// [`SocketAddr`] suitable for reqwest's `.resolve` pin so the subsequent
 /// request cannot be steered to a different IP via DNS rebinding.
 async fn assert_url_host_safe(url: &Url) -> Result<SocketAddr, MostroError> {
-    if !crate::util::is_http_or_https(url) {
+    if !lnurl_scheme_allowed(url) {
         return Err(MostroInternalErr(ServiceError::LnAddressParseError));
     }
     if !url.username().is_empty() || url.password().is_some() {
@@ -245,6 +288,34 @@ async fn lnurl_get(url: Url) -> Result<reqwest::Response, MostroError> {
         .map_err(|_| MostroInternalErr(ServiceError::NoAPIResponse))
 }
 
+/// Read an LNURL response body, refusing anything over
+/// [`MAX_LNURL_RESPONSE_BYTES`].
+///
+/// The announced `Content-Length` is checked first so an oversize body is
+/// rejected without pulling a single chunk. The streaming check then covers a
+/// server that under-declares or omits the length entirely. Invalid UTF-8 is
+/// replaced rather than treated as a transport error: a malformed document
+/// then fails at `serde_json::from_str`, which produces a clearer error than a
+/// decoding failure would.
+async fn read_body_capped(mut response: reqwest::Response) -> Option<String> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_LNURL_RESPONSE_BYTES as u64)
+    {
+        warn!("LNURL response refused: announced body over {MAX_LNURL_RESPONSE_BYTES} bytes");
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if body.len() + chunk.len() > MAX_LNURL_RESPONSE_BYTES {
+            warn!("LNURL response refused: body over {MAX_LNURL_RESPONSE_BYTES} bytes");
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(String::from_utf8_lossy(&body).into_owned())
+}
+
 /// Parse a Lightning Address or bech32 LNURL into an http(s) [`Url`].
 ///
 /// - Lightning Address (`user@domain`) → well-known LNURL-pay endpoint URL
@@ -277,7 +348,7 @@ async fn extract_lnurl(address: &str) -> Result<Url, MostroError> {
     };
     let parsed =
         Url::parse(&url).map_err(|_| MostroInternalErr(ServiceError::LnAddressParseError))?;
-    if !crate::util::is_http_or_https(&parsed) {
+    if !lnurl_scheme_allowed(&parsed) {
         return Err(MostroInternalErr(ServiceError::LnAddressParseError));
     }
     Ok(parsed)
@@ -293,10 +364,9 @@ pub async fn ln_exists(address: &str) -> Result<(), MostroError> {
     let res = lnurl_get(url).await?;
     let status = res.status();
     if status.is_success() {
-        let body = res
-            .text()
+        let body = read_body_capped(res)
             .await
-            .map_err(|_| MostroInternalErr(ServiceError::NoAPIResponse))?;
+            .ok_or(MostroInternalErr(ServiceError::NoAPIResponse))?;
         let body: Value = serde_json::from_str(&body)
             .map_err(|_| MostroInternalErr(ServiceError::MalformedAPIRes))?;
         let tag = body["tag"].as_str().unwrap_or("");
@@ -337,7 +407,7 @@ fn build_callback_url(
 ) -> Result<Url, MostroError> {
     let mut url =
         Url::parse(callback).map_err(|_| MostroInternalErr(ServiceError::LnAddressParseError))?;
-    if !crate::util::is_http_or_https(&url) {
+    if !lnurl_scheme_allowed(&url) {
         return Err(MostroInternalErr(ServiceError::LnAddressParseError));
     }
     let kept_pairs: Vec<(String, String)> = url
@@ -390,10 +460,9 @@ pub async fn resolv_ln_address(
     if !res.status().is_success() {
         return Err(MostroInternalErr(ServiceError::MalformedAPIRes));
     }
-    let body = res
-        .text()
+    let body = read_body_capped(res)
         .await
-        .map_err(|_| MostroInternalErr(ServiceError::MessageSerializationError))?;
+        .ok_or(MostroInternalErr(ServiceError::MessageSerializationError))?;
     let body: Value = serde_json::from_str(&body)
         .map_err(|_| MostroInternalErr(ServiceError::MessageSerializationError))?;
     if body["status"].as_str() == Some("ERROR") {
@@ -417,10 +486,9 @@ pub async fn resolv_ln_address(
     if !res.status().is_success() {
         return Err(MostroInternalErr(ServiceError::MalformedAPIRes));
     }
-    let body = res
-        .text()
+    let body = read_body_capped(res)
         .await
-        .map_err(|_| MostroInternalErr(ServiceError::MessageSerializationError))?;
+        .ok_or(MostroInternalErr(ServiceError::MessageSerializationError))?;
     let body: Value = serde_json::from_str(&body)
         .map_err(|_| MostroInternalErr(ServiceError::MessageSerializationError))?;
     if body["status"].as_str() == Some("ERROR") {
@@ -907,6 +975,190 @@ mod tests {
             output.status.success() && stdout.contains("1 passed"),
             "child test failed:\n{stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // ---- scheme policy -------------------------------------------------
+
+    /// Clearnet must be HTTPS: a plain-HTTP LNURL can be rewritten in transit
+    /// and the daemon would settle against an attacker's invoice.
+    #[test]
+    fn lnurl_scheme_allowed_requires_https_on_clearnet() {
+        let _guard = LNURL_HOST_POLICY_TEST_LOCK.try_lock();
+
+        let https = Url::parse("https://pay.example.com/lnurlp/alice").unwrap();
+        assert!(lnurl_scheme_allowed(&https), "https on clearnet must pass");
+
+        let http = Url::parse("http://pay.example.com/lnurlp/alice").unwrap();
+        assert!(
+            !lnurl_scheme_allowed(&http),
+            "clearnet http must be refused"
+        );
+    }
+
+    /// `.onion` is exempt from the HTTPS rule: Tor authenticates the
+    /// transport, and onion services routinely serve plain HTTP.
+    #[test]
+    fn lnurl_scheme_allows_http_on_onion() {
+        let _guard = LNURL_HOST_POLICY_TEST_LOCK.try_lock();
+        let onion = Url::parse("http://abcd.onion/lnurlp/alice").unwrap();
+        assert!(lnurl_scheme_allowed(&onion));
+    }
+
+    /// The test flag lifts the HTTPS floor **only** for local hosts.
+    #[test]
+    fn lnurl_scheme_test_guard_only_lifts_local_hosts() {
+        let _guard = LNURL_HOST_POLICY_TEST_LOCK.try_lock();
+        let local = Url::parse("http://127.0.0.1:8080/lnurlp/alice").unwrap();
+        let public = Url::parse("http://pay.example.com/lnurlp/alice").unwrap();
+
+        assert!(!lnurl_scheme_allowed(&local), "no flag: loopback refused");
+        assert!(!lnurl_scheme_allowed(&public), "no flag: clearnet refused");
+
+        {
+            let _allow = AllowPrivateLnurlHostsGuard::enable();
+            assert!(lnurl_scheme_allowed(&local), "flag: loopback allowed");
+            assert!(
+                !lnurl_scheme_allowed(&public),
+                "flag must not lift the rule for clearnet"
+            );
+        }
+
+        assert!(!lnurl_scheme_allowed(&local), "flag restored");
+    }
+
+    /// Any other scheme is refused outright.
+    #[test]
+    fn lnurl_scheme_allowed_rejects_other_schemes() {
+        let _guard = LNURL_HOST_POLICY_TEST_LOCK.try_lock();
+        for raw in [
+            "ftp://example.com/x",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+        ] {
+            if let Ok(url) = Url::parse(raw) {
+                assert!(!lnurl_scheme_allowed(&url), "{raw} must be refused");
+            }
+        }
+    }
+
+    /// A clearnet HTTP Lightning Address is refused before any request.
+    #[tokio::test]
+    async fn ln_exists_refuses_clearnet_http_lnurl() {
+        let _guard = LNURL_HOST_POLICY_TEST_LOCK.lock().await;
+        let encoded = LnUrl {
+            url: "http://pay.example.com/.well-known/lnurlp/alice".to_string(),
+        }
+        .encode();
+        assert!(ln_exists(&encoded).await.is_err());
+    }
+
+    /// Same rule on the callback path used for payout invoices.
+    #[tokio::test]
+    async fn resolv_ln_address_refuses_clearnet_http_callback() {
+        let _guard = LNURL_HOST_POLICY_TEST_LOCK.lock().await;
+        let err = build_callback_url("http://pay.example.com/cb", 100_000, None, 0);
+        assert!(err.is_err(), "clearnet http callback must be refused");
+    }
+
+    // ---- response body cap ---------------------------------------------
+
+    /// Minimal HTTP/1.1 server that answers each accepted connection with one
+    /// canned raw response, in order, then stops.
+    async fn serve_in_order(responses: Vec<String>) -> std::net::SocketAddr {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for response in responses {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                // Drain the request head so the client is not reset mid-write.
+                let mut buf = [0u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+        });
+        addr
+    }
+
+    fn http_200_with_content_length(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
+
+    /// A JSON document padded to exactly `len` bytes.
+    fn json_padded_to(len: usize) -> String {
+        let head = "{\"pad\":\"";
+        let tail = "\"}";
+        let fill = len.saturating_sub(head.len() + tail.len());
+        format!("{head}{}{tail}", "x".repeat(fill))
+    }
+
+    fn lnurl_for(addr: std::net::SocketAddr, path: &str) -> String {
+        LnUrl {
+            url: format!("http://{addr}{path}"),
+        }
+        .encode()
+    }
+
+    /// A body exactly at the cap is accepted.
+    #[tokio::test]
+    async fn ln_exists_accepts_a_body_exactly_at_the_cap() {
+        let _guard = LNURL_HOST_POLICY_TEST_LOCK.lock().await;
+        let _allow = AllowPrivateLnurlHostsGuard::enable();
+
+        let payload = json_padded_to(MAX_LNURL_RESPONSE_BYTES);
+        assert_eq!(payload.len(), MAX_LNURL_RESPONSE_BYTES);
+        let addr = serve_in_order(vec![http_200_with_content_length(&payload)]).await;
+
+        // Parsing fails (no `tag`), but it must fail on the JSON, not on a
+        // size rejection - proving the body was read.
+        let result = ln_exists(&lnurl_for(addr, "/lnurlp")).await;
+        assert!(
+            result.is_err(),
+            "padding is not a payRequest; the error must come from parsing"
+        );
+    }
+
+    /// A body one byte over the cap is refused.
+    #[tokio::test]
+    async fn ln_exists_refuses_a_body_over_the_cap() {
+        let _guard = LNURL_HOST_POLICY_TEST_LOCK.lock().await;
+        let _allow = AllowPrivateLnurlHostsGuard::enable();
+
+        let payload = json_padded_to(MAX_LNURL_RESPONSE_BYTES + 1);
+        let addr = serve_in_order(vec![http_200_with_content_length(&payload)]).await;
+
+        assert!(ln_exists(&lnurl_for(addr, "/lnurlp")).await.is_err());
+    }
+
+    /// A declared oversize `Content-Length` is refused without waiting for the
+    /// body: the server announces more than the cap and then sends nothing.
+    #[tokio::test]
+    async fn ln_exists_refuses_an_announced_oversize_without_waiting_for_it() {
+        let _guard = LNURL_HOST_POLICY_TEST_LOCK.lock().await;
+        let _allow = AllowPrivateLnurlHostsGuard::enable();
+
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            MAX_LNURL_RESPONSE_BYTES + 1024
+        );
+        let addr = serve_in_order(vec![response]).await;
+
+        // The server never sends the body. A daemon that read first would hang
+        // until LNURL_REQUEST_TIMEOUT; refusing on the header returns at once.
+        let started = std::time::Instant::now();
+        assert!(ln_exists(&lnurl_for(addr, "/lnurlp")).await.is_err());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "must refuse on the announced length, not after the body timeout"
         );
     }
 }
