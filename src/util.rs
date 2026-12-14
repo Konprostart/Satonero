@@ -1635,6 +1635,7 @@ impl HoldInvoiceOrigin {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn show_hold_invoice(
     my_keys: &Keys,
     payment_request: Option<String>,
