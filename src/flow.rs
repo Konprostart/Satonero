@@ -278,7 +278,8 @@ pub async fn hold_invoice_settlement(
     let updated = sqlx::query(
         "UPDATE orders \
          SET status = ?, hold_settled_at = ?, payout_payment_hash = ? \
-         WHERE id = ? AND status IN (?, ?) AND hold_settled_at = 0",
+         WHERE id = ? AND status IN (?, ?) \
+           AND (hold_settled_at IS NULL OR hold_settled_at = 0)",
     )
     .bind(Status::SettledHoldInvoice.to_string())
     .bind(now)
@@ -1574,7 +1575,8 @@ mod tests {
         // `release_action` does with its own CAS.
         let released = sqlx::query(
             "UPDATE orders SET status = ?, hold_settled_at = ? \
-             WHERE id = ? AND status IN (?, ?) AND hold_settled_at = 0",
+             WHERE id = ? AND status IN (?, ?) \
+               AND (hold_settled_at IS NULL OR hold_settled_at = 0)",
         )
         .bind(Status::SettledHoldInvoice.to_string())
         .bind(Timestamp::now().as_secs() as i64)
@@ -1655,5 +1657,45 @@ mod tests {
                 .any(|(id, h, _)| *id == order.id && h == &expected_payout_hash()),
             "the recovered order must be visible to reconcile, got {inflight:?}"
         );
+    }
+
+    /// `hold_settled_at` was added by a migration without a DEFAULT, so a
+    /// fresh row carries NULL rather than 0. The CAS must accept both: the
+    /// recovery would otherwise be dead code (NULL = 0 is false in SQLite) -
+    /// which is exactly what the first CI run on these tests showed.
+    #[tokio::test]
+    async fn hold_invoice_settlement_cas_accepts_null_and_zero_hold_settled_at() {
+        init_global_settings();
+        let pool = create_migrated_pool().await;
+
+        for (label, initial) in [("null", None), ("zero", Some(0i64))] {
+            let hash = format!("{}{}", "9a".repeat(16), "00".repeat(16));
+            let order = insert_fiat_sent_with_invoice(&pool, &hash, Status::FiatSent).await;
+
+            // Pin the column to the shape this case is about. A fresh row is
+            // NULL; the `zero` case is what an older write path leaves.
+            sqlx::query("UPDATE orders SET hold_settled_at = ? WHERE id = ?")
+                .bind(initial)
+                .bind(order.id)
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            assert!(
+                hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
+                    .await
+                    .is_ok()
+            );
+
+            let updated = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
+            assert_eq!(
+                updated.status,
+                Status::SettledHoldInvoice.to_string(),
+                "recovery must match hold_settled_at {label}"
+            );
+            let (held_at, payout_hash) = settlement_columns(&pool, order.id).await;
+            assert!(held_at > 0, "recovery must stamp hold_settled_at for {label}");
+            assert_eq!(payout_hash.as_deref(), Some(expected_payout_hash().as_str()));
+        }
     }
 }
