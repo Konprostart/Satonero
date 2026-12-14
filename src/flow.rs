@@ -1336,11 +1336,7 @@ mod tests {
 
     /// Insert a `fiat-sent` order carrying a decodable buyer invoice, which is
     /// the state a crash between LND settle and the DB write leaves behind.
-    async fn insert_fiat_sent_with_invoice(
-        pool: &SqlitePool,
-        hash: &str,
-        status: Status,
-    ) -> Order {
+    async fn insert_fiat_sent_with_invoice(pool: &SqlitePool, hash: &str, status: Status) -> Order {
         let buyer = create_test_keys().public_key().to_string();
         let seller = create_test_keys().public_key().to_string();
         let master_buyer = create_test_keys().public_key().to_string();
@@ -1402,10 +1398,7 @@ mod tests {
         let first = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
         let (first_held, first_hash) = settlement_columns(&pool, _order.id).await;
         assert!(first_held > 0, "the settlement must have been stamped");
-        assert_eq!(
-            first_hash.as_deref(),
-            Some(expected_payout_hash().as_str())
-        );
+        assert_eq!(first_hash.as_deref(), Some(expected_payout_hash().as_str()));
 
         // The replay LND delivers on a resubscribe.
         assert!(
@@ -1559,7 +1552,9 @@ mod tests {
         let (_, payout_hash) = settlement_columns(&pool, order.id).await;
         assert!(payout_hash.is_some());
 
-        let inflight = crate::db::find_inflight_payouts(&pool, i64::MAX).await.unwrap();
+        let inflight = crate::db::find_inflight_payouts(&pool, i64::MAX)
+            .await
+            .unwrap();
         assert!(
             inflight.iter().any(|(id, _, _)| *id == order.id),
             "the order must be reconcilable after the recovery CAS, got {inflight:?}"
@@ -1651,10 +1646,13 @@ mod tests {
 
         // The reconcile query must see it. claimed_before = now means a claim
         // just written (payout_claimed_at IS NULL here) is still eligible.
-        let inflight = crate::db::find_inflight_payouts(&pool, i64::MAX).await.unwrap();
+        let inflight = crate::db::find_inflight_payouts(&pool, i64::MAX)
+            .await
+            .unwrap();
         assert!(
-            inflight.iter().any(|(id, h, _)| *id == order.id
-                && h == &expected_payout_hash()),
+            inflight
+                .iter()
+                .any(|(id, h, _)| *id == order.id && h == &expected_payout_hash()),
             "the recovered order must be visible to reconcile, got {inflight:?}"
         );
     }
