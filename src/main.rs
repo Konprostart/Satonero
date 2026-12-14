@@ -374,7 +374,7 @@ async fn main() -> Result<()> {
                         }
                     };
                     tracing::info!("Resubscribing order id - {}", invoice.id);
-                    if let Err(e) = invoice_subscribe(r_hash, None).await {
+                    if let Err(e) = invoice_subscribe(r_hash, None, None).await {
                         tracing::error!("Ln node error {e}")
                     }
                 }

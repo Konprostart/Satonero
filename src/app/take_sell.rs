@@ -274,6 +274,7 @@ pub async fn take_sell_action(
             order,
             request_id,
             HoldInvoiceOrigin::Take,
+            Some(ctx),
         )
         .await?;
     }

@@ -2100,6 +2100,7 @@ async fn resume_take_after_bond(
                 order,
                 request_id,
                 HoldInvoiceOrigin::Take,
+                None,
             )
             .await
         }
@@ -2117,6 +2118,7 @@ async fn resume_take_after_bond(
                     order,
                     request_id,
                     HoldInvoiceOrigin::Take,
+                    None,
                 )
                 .await
             } else {

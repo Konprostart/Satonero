@@ -233,12 +233,90 @@ pub async fn hold_invoice_paid(
     Ok(())
 }
 
-pub async fn hold_invoice_settlement(hash: &str, pool: &SqlitePool) -> Result<()> {
+/// LND confirmed the seller's hold invoice was settled.
+///
+/// Normally `release_action` has already moved the order on by the time this
+/// fires. After a crash between LND's `SettleInvoice` and the DB write the
+/// order is still `fiat-sent` with `hold_settled_at = 0`, and this is the only
+/// place that sees the settlement: `find_held_invoices` resubscribes the
+/// invoice, LND replays `SETTLED`, and everything downstream hangs on `do_payment`
+/// never being called.
+///
+/// So this resumes the transition. One UPDATE writes the status, the escrow
+/// timestamp and the payout hash together:
+///
+/// - the hash makes the order visible to `find_inflight_payouts` immediately,
+///   so another crash before `do_payment` still lets `reconcile_inflight_payouts`
+///   pick it up;
+/// - the `status IN ('fiat-sent','dispute')` and `hold_settled_at = 0` guards
+///   are the compare-and-set: a concurrent manual `release` that already
+///   transitioned the order makes this a no-op.
+pub async fn hold_invoice_settlement(
+    hash: &str,
+    pool: &SqlitePool,
+    ctx: Option<&crate::app::context::AppContext>,
+    my_keys: &Keys,
+) -> Result<()> {
     let order = crate::db::find_order_by_hash(pool, hash).await?;
     info!(
         "Order Id: {} - Invoice with hash: {} was settled!",
         order.id, hash
     );
+
+    // The payout hash comes from the buyer invoice, exactly as
+    // `dispatch_payout` computes it. Without a buyer invoice there is
+    // nothing to pay; the normal path already refuses to release.
+    let Some(invoice) = order.buyer_invoice.as_deref() else {
+        return Ok(());
+    };
+    let payout_hash = match crate::lightning::invoice::decode_invoice(invoice) {
+        Ok(inv) => crate::util::bytes_to_string(inv.payment_hash().as_ref()),
+        Err(_) => return Ok(()),
+    };
+
+    let now = Timestamp::now().as_secs() as i64;
+    let updated = sqlx::query(
+        "UPDATE orders \
+         SET status = ?, hold_settled_at = ?, payout_payment_hash = ? \
+         WHERE id = ? AND status IN (?, ?) AND hold_settled_at = 0",
+    )
+    .bind(Status::SettledHoldInvoice.to_string())
+    .bind(now)
+    .bind(&payout_hash)
+    .bind(order.id)
+    .bind(Status::FiatSent.to_string())
+    .bind(Status::Dispute.to_string())
+    .execute(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+
+    if updated.rows_affected() == 0 {
+        // Another path (a manual release, or a second subscriber) already
+        // moved the order on. Nothing left to do.
+        info!(
+            order_id = %order.id,
+            "settlement recovery: order already past fiat-sent; not notifying"
+        );
+        return Ok(());
+    }
+
+    // Tell the buyer the escrow is settled, the same message `release_action`
+    // sends. Before the payout: the protocol treats `Released` as "the seller
+    // released", not "the buyer was paid" - the payout follows separately.
+    if let Ok(buyer_pubkey) = order.get_buyer_pubkey() {
+        enqueue_order_msg(None, Some(order.id), Action::Released, None, buyer_pubkey, None)
+            .await;
+    }
+
+    // Resume the buyer payout. `do_payment` is keyed on the payout hash this
+    // UPDATE already wrote, so a concurrent call cannot double-pay.
+    let Some(ctx) = ctx else { return Ok(()); };
+    let mut order = order;
+    order.status = Status::SettledHoldInvoice.to_string();
+    if let Err(e) = crate::app::release::do_payment(ctx, order.clone(), None).await {
+        tracing::warn!(order_id = %order.id, "settlement recovery: do_payment failed: {e}");
+    }
+
     Ok(())
 }
 
@@ -772,7 +850,7 @@ mod tests {
         let hash = "dd".repeat(32);
         insert_order_with_hash(&pool, &hash, Status::Active, None, None, None, None).await;
 
-        assert!(hold_invoice_settlement(&hash, &pool).await.is_ok());
+        assert!(hold_invoice_settlement(&hash, &pool, None, &create_test_keys()).await.is_ok());
         assert!(hold_invoice_canceled(&hash, &pool, &create_test_keys())
             .await
             .is_ok());
@@ -801,7 +879,7 @@ mod tests {
         let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
         // This test would require setting up database with order data
-        let result = hold_invoice_settlement(hash, &pool).await;
+        let result = hold_invoice_settlement(hash, &pool, None, &create_test_keys()).await;
         // Should fail without proper database setup
         assert!(result.is_ok() || result.is_err());
     }
