@@ -255,7 +255,7 @@ pub async fn hold_invoice_settlement(
     hash: &str,
     pool: &SqlitePool,
     ctx: Option<&crate::app::context::AppContext>,
-    my_keys: &Keys,
+    _my_keys: &Keys,
 ) -> Result<()> {
     let order = crate::db::find_order_by_hash(pool, hash).await?;
     info!(
@@ -304,13 +304,22 @@ pub async fn hold_invoice_settlement(
     // sends. Before the payout: the protocol treats `Released` as "the seller
     // released", not "the buyer was paid" - the payout follows separately.
     if let Ok(buyer_pubkey) = order.get_buyer_pubkey() {
-        enqueue_order_msg(None, Some(order.id), Action::Released, None, buyer_pubkey, None)
-            .await;
+        enqueue_order_msg(
+            None,
+            Some(order.id),
+            Action::Released,
+            None,
+            buyer_pubkey,
+            None,
+        )
+        .await;
     }
 
     // Resume the buyer payout. `do_payment` is keyed on the payout hash this
     // UPDATE already wrote, so a concurrent call cannot double-pay.
-    let Some(ctx) = ctx else { return Ok(()); };
+    let Some(ctx) = ctx else {
+        return Ok(());
+    };
     let mut order = order;
     order.status = Status::SettledHoldInvoice.to_string();
     if let Err(e) = crate::app::release::do_payment(ctx, order.clone(), None).await {
@@ -850,7 +859,9 @@ mod tests {
         let hash = "dd".repeat(32);
         insert_order_with_hash(&pool, &hash, Status::Active, None, None, None, None).await;
 
-        assert!(hold_invoice_settlement(&hash, &pool, None, &create_test_keys()).await.is_ok());
+        assert!(hold_invoice_settlement(&hash, &pool, None, &create_test_keys())
+            .await
+            .is_ok());
         assert!(hold_invoice_canceled(&hash, &pool, &create_test_keys())
             .await
             .is_ok());

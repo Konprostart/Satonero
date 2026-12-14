@@ -1916,13 +1916,8 @@ pub async fn invoice_subscribe(
                             continue;
                         }
                     };
-                    if let Err(e) = flow::hold_invoice_settlement(
-                        &hash,
-                        &pool,
-                        ctx.as_ref(),
-                        keys,
-                    )
-                    .await
+                    if let Err(e) =
+                        flow::hold_invoice_settlement(&hash, &pool, ctx.as_ref(), keys).await
                     {
                         info!("Invoice flow error {e}");
                     }
@@ -4270,6 +4265,7 @@ mod tests {
             order,
             None,
             HoldInvoiceOrigin::Take,
+            None,
         )
         .await;
         assert!(res.is_err(), "no LND reachable in unit tests");
