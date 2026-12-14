@@ -1425,8 +1425,11 @@ mod tests {
         init_global_settings();
         let pool = create_migrated_pool().await;
 
-        for status in [Status::Success, Status::Canceled] {
-            let hash = format!("{}{}", "3c".repeat(16), "00".repeat(16));
+        // A distinct payment hash per status: `orders.hash` has no unique
+        // index, so a shared hash would leave two rows and `find_order_by_hash`
+        // (fetch_one) would hand back the first one for both iterations.
+        for (status, prefix) in [(Status::Success, "3c"), (Status::Canceled, "3d")] {
+            let hash = format!("{}{}", prefix.repeat(16), "00".repeat(16));
             let _order = insert_fiat_sent_with_invoice(&pool, &hash, status).await;
 
             assert!(
@@ -1668,8 +1671,10 @@ mod tests {
         init_global_settings();
         let pool = create_migrated_pool().await;
 
-        for (label, initial) in [("null", None), ("zero", Some(0i64))] {
-            let hash = format!("{}{}", "9a".repeat(16), "00".repeat(16));
+        // Same reason as the terminal-status test: a distinct hash per case so
+        // `find_order_by_hash` cannot resolve the first row for both.
+        for (label, initial, prefix) in [("null", None, "9a"), ("zero", Some(0i64), "9b")] {
+            let hash = format!("{}{}", prefix.repeat(16), "00".repeat(16));
             let order = insert_fiat_sent_with_invoice(&pool, &hash, Status::FiatSent).await;
 
             // Pin the column to the shape this case is about. A fresh row is
