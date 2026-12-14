@@ -1694,8 +1694,14 @@ mod tests {
                 "recovery must match hold_settled_at {label}"
             );
             let (held_at, payout_hash) = settlement_columns(&pool, order.id).await;
-            assert!(held_at > 0, "recovery must stamp hold_settled_at for {label}");
-            assert_eq!(payout_hash.as_deref(), Some(expected_payout_hash().as_str()));
+            assert!(
+                held_at > 0,
+                "recovery must stamp hold_settled_at for {label}"
+            );
+            assert_eq!(
+                payout_hash.as_deref(),
+                Some(expected_payout_hash().as_str())
+            );
         }
     }
 }
