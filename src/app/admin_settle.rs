@@ -4,7 +4,6 @@ use crate::db::{
     ensure_dispute_finalize_permission, find_dispute_by_order_id, is_assigned_solver,
     is_dispute_taken_by_admin,
 };
-use crate::lightning::LndConnector;
 use crate::nip33::{create_dispute_event_tags, new_dispute_event};
 use crate::util::{enqueue_order_msg, get_order, settle_seller_hold_invoice, update_order_event};
 
@@ -16,13 +15,16 @@ use tracing::error;
 
 use super::release::do_payment;
 
-pub async fn admin_settle_action(
+pub async fn admin_settle_action<L>(
     ctx: &AppContext,
     msg: Message,
     event: &UnwrappedMessage,
     my_keys: &Keys,
-    ln_client: &mut LndConnector,
-) -> Result<(), MostroError> {
+    ln_client: &mut L,
+) -> Result<(), MostroError>
+where
+    L: crate::escrow::EscrowBackend + crate::app::bond::slash::SettleLightning + Send,
+{
     let pool = ctx.pool();
     // Get request id
     let request_id = msg.get_inner_message_kind().request_id;
@@ -136,7 +138,43 @@ pub async fn admin_settle_action(
     .await
     .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
 
-    if result.rows_affected() == 0 {
+    // The DB UPDATE can lose to the settlement callback
+    // (`hold_invoice_settlement`): LND's SETTLED replay may land between our
+    // `settle_seller_hold_invoice` call and this UPDATE, and the callback
+    // performs the same transition itself (status + hold_settled_at +
+    // payout_payment_hash, guarded on the pre-settlement state) before we do.
+    // The callback also starts the buyer payout, but everything *else* here —
+    // the dispute row/Settled event, the `AdminSettled` fan-out, the bond
+    // resolution and the range maker close — is still ours to do. Returning
+    // early would silently drop all of it.
+    //
+    // A failed CAS is not proof "somebody else finished": only the row that
+    // is already `settled-hold-invoice` with the payout hash of *our* buyer
+    // invoice is the callback's shape. Any other status or hash means the
+    // order is no longer ours to settle.
+    let won_by_callback = if result.rows_affected() == 0 {
+        let settled_hash = order_updated
+            .buyer_invoice
+            .as_deref()
+            .and_then(|invoice| crate::lightning::invoice::decode_invoice(invoice).ok())
+            .map(|invoice| crate::util::bytes_to_string(invoice.payment_hash().as_ref()));
+        let row: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT status, payout_payment_hash FROM orders WHERE id = ?")
+                .bind(order_updated.id)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+        matches!(
+            &row,
+            Some((status, Some(hash)))
+                if *status == Status::SettledHoldInvoice.to_string()
+                    && settled_hash.as_deref() == Some(hash.as_str())
+        )
+    } else {
+        false
+    };
+
+    if result.rows_affected() == 0 && !won_by_callback {
         tracing::warn!(
             "Order {} not transitioned to settled-hold-invoice: status changed concurrently",
             order_updated.id
@@ -268,6 +306,7 @@ mod handler_tests {
     use super::*;
     use crate::app::context::test_utils::{test_settings, TestContextBuilder};
     use crate::lightning::LndConnector;
+    use async_trait::async_trait;
     use sqlx::SqlitePool;
     use std::sync::Arc;
 
@@ -586,6 +625,407 @@ mod handler_tests {
 
         let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
         assert_eq!(stored.status, Status::Dispute.to_string());
+    }
+
+    // ---- settlement callback race (admin_settle) -------------------------
+    //
+    // The admin path has the same seam as `release_action`: the LND
+    // SettleInvoice call happens before the admin's DB UPDATE, and the
+    // SETTLED callback (`flow::hold_invoice_settlement`) may perform the
+    // same transition first. The admin's UPDATE then matches zero rows —
+    // and must not skip the dispute close, the `AdminSettled` fan-out, the
+    // bond resolution and the payout.
+
+    /// Escrow stub whose `settle_hold_invoice` (the LND SettleInvoice call)
+    /// performs the callback's transition first, then returns Ok: the admin
+    /// update will find zero rows and must continue the rest of its work.
+    struct CallbackWinsAdminEscrow {
+        pool: Arc<SqlitePool>,
+        order_id: uuid::Uuid,
+        payout_invoice: String,
+    }
+
+    #[async_trait]
+    impl crate::escrow::EscrowBackend for CallbackWinsAdminEscrow {
+        async fn create_hold_invoice(
+            &mut self,
+            _description: &str,
+            _amount: i64,
+        ) -> Result<(String, Vec<u8>, Vec<u8>), MostroError> {
+            Ok(("lnbc1".to_string(), vec![0u8; 32], vec![1u8; 32]))
+        }
+
+        async fn settle_hold_invoice(&mut self, _preimage: &str) -> Result<(), MostroError> {
+            let payout_hash = crate::util::bytes_to_string(
+                crate::lightning::invoice::decode_invoice(&self.payout_invoice)
+                    .unwrap()
+                    .payment_hash()
+                    .as_ref(),
+            );
+            let now = chrono::Utc::now().timestamp();
+            let updated = sqlx::query(
+                "UPDATE orders SET status = ?, hold_settled_at = ?, payout_payment_hash = ? \
+                 WHERE id = ? AND status IN (?, ?) \
+                   AND (hold_settled_at IS NULL OR hold_settled_at = 0)",
+            )
+            .bind(Status::SettledHoldInvoice.to_string())
+            .bind(now)
+            .bind(&payout_hash)
+            .bind(self.order_id)
+            .bind(Status::FiatSent.to_string())
+            .bind(Status::Dispute.to_string())
+            .execute(self.pool.as_ref())
+            .await
+            .unwrap();
+            assert_eq!(updated.rows_affected(), 1, "callback wins the transition");
+            Ok(())
+        }
+
+        async fn cancel_hold_invoice(&mut self, _hash: &str) -> Result<(), MostroError> {
+            Ok(())
+        }
+    }
+
+    impl crate::app::bond::slash::SettleLightning for CallbackWinsAdminEscrow {
+        fn settle_hold_invoice<'a>(
+            &'a mut self,
+            _preimage: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), MostroError>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// Escrow stub that just settles successfully (the admin wins the DB
+    /// UPDATE itself; no callback).
+    struct SettleOkEscrow;
+
+    #[async_trait]
+    impl crate::escrow::EscrowBackend for SettleOkEscrow {
+        async fn create_hold_invoice(
+            &mut self,
+            _description: &str,
+            _amount: i64,
+        ) -> Result<(String, Vec<u8>, Vec<u8>), MostroError> {
+            Ok(("lnbc1".to_string(), vec![0u8; 32], vec![1u8; 32]))
+        }
+
+        async fn settle_hold_invoice(&mut self, _preimage: &str) -> Result<(), MostroError> {
+            Ok(())
+        }
+
+        async fn cancel_hold_invoice(&mut self, _hash: &str) -> Result<(), MostroError> {
+            Ok(())
+        }
+    }
+
+    impl crate::app::bond::slash::SettleLightning for SettleOkEscrow {
+        fn settle_hold_invoice<'a>(
+            &'a mut self,
+            _preimage: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), MostroError>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// The same invoice fixture the release tests use: a real regtest bolt11
+    /// so the payout hash path has something to decode.
+    const ADMIN_TEST_INVOICE: &str = "lnbcrt500u1p3lzwdzpp5t9kgwgwd07y2lrwdscdnkqu4scrcgpm5pt9uwx0rxn5rxawlxlvqdqqcqzpgxqyz5vqsp5a6k7syfxeg8jy63rteywwjla5rrg2pvhedx8ajr2ltm4seydhsqq9qyyssq0n2uwlumsx4d0mtjm8tp7jw3y4da6p6z9gyyjac0d9xugf72lhh4snxpugek6n83geafue9ndgrhuhzk98xcecu2t3z56ut35mkammsqscqp0n";
+
+    async fn dispute_with_invoice(
+        pool: &SqlitePool,
+        seller: PublicKey,
+        buyer: PublicKey,
+        invoice: Option<&str>,
+        hash: Option<&str>,
+    ) -> Order {
+        let mut order = dispute_order(seller, buyer);
+        order.seller_dispute = true;
+        order.buyer_invoice = invoice.map(|s| s.to_string());
+        order.hash = hash.map(|s| s.to_string());
+        order.preimage = Some("aa".repeat(32));
+        order.create(pool).await.unwrap()
+    }
+
+    async fn actions_for_order(order_id: uuid::Uuid) -> Vec<Action> {
+        crate::config::MESSAGE_QUEUES
+            .queue_order_msg
+            .read()
+            .await
+            .iter()
+            .filter(|(msg, _)| msg.get_inner_message_kind().id == Some(order_id))
+            .map(|(msg, _)| msg.get_inner_message_kind().action.clone())
+            .collect()
+    }
+
+    async fn payout_hash_of(pool: &SqlitePool, id: uuid::Uuid) -> Option<String> {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT payout_payment_hash FROM orders WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// The admin's DB UPDATE can lose to the settlement callback that
+    /// completed the transition first (see P2 in release_action). The admin
+    /// must NOT return early: it still owns the dispute close, the
+    /// `AdminSettled` fan-out, the bond resolution and the payout.
+    #[tokio::test]
+    async fn admin_settle_continues_when_the_settlement_callback_won() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let order = dispute_with_invoice(
+            ctx.pool(),
+            seller,
+            buyer,
+            Some(ADMIN_TEST_INVOICE),
+            Some("aa".repeat(32).as_str()),
+        )
+        .await;
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+        let mut escrow = CallbackWinsAdminEscrow {
+            pool: pool.clone(),
+            order_id: order.id,
+            payout_invoice: ADMIN_TEST_INVOICE.to_string(),
+        };
+
+        let result = admin_settle_action(
+            &ctx,
+            settle_msg(order.id),
+            &admin_event(admin.public_key()),
+            &admin,
+            &mut escrow,
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "admin settle must still succeed: {result:?}"
+        );
+
+        // The callback's transition stands, with the payout hash written.
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::SettledHoldInvoice.to_string());
+        assert!(
+            payout_hash_of(ctx.pool(), order.id).await.is_some(),
+            "the payout hash must be the callback's (same invoice)"
+        );
+
+        // The dispute fan-out was NOT skipped (it is the admin's own work —
+        // the callback does not send AdminSettled).
+        let actions = actions_for_order(order.id).await;
+        assert!(
+            actions.contains(&Action::AdminSettled),
+            "AdminSettled must not be skipped after a callback win: {actions:?}"
+        );
+    }
+
+    /// The admin wins the UPDATE itself: the callback that arrives later is
+    /// a no-op (the row is already settled), and the admin completes its
+    /// work.
+    #[tokio::test]
+    async fn admin_settle_wins_and_a_late_callback_is_a_noop() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let hold_hash = "70".repeat(32);
+        let order = dispute_with_invoice(
+            ctx.pool(),
+            seller,
+            buyer,
+            Some(ADMIN_TEST_INVOICE),
+            Some(hold_hash.as_str()),
+        )
+        .await;
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+        let mut escrow = SettleOkEscrow;
+
+        let result = admin_settle_action(
+            &ctx,
+            settle_msg(order.id),
+            &admin_event(admin.public_key()),
+            &admin,
+            &mut escrow,
+        )
+        .await;
+        assert!(result.is_ok(), "admin settle must succeed: {result:?}");
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::SettledHoldInvoice.to_string());
+        let before = actions_for_order(order.id).await;
+        let admin_settled_before = before
+            .iter()
+            .filter(|a| **a == Action::AdminSettled)
+            .count();
+
+        // A late SETTLED replay: the order is already settled, the callback
+        // does nothing and sends nothing new.
+        crate::flow::hold_invoice_settlement(&hold_hash, ctx.pool(), Some(&ctx), &admin)
+            .await
+            .unwrap();
+        let after = actions_for_order(order.id).await;
+        let admin_settled_after = after.iter().filter(|a| **a == Action::AdminSettled).count();
+        assert_eq!(
+            admin_settled_after, admin_settled_before,
+            "a late callback must not re-send AdminSettled"
+        );
+        let stored_after = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored_after.status, Status::SettledHoldInvoice.to_string());
+    }
+
+    /// A repeated callback for the same invoice is a no-op: it converges on
+    /// the same settled row and does not add messages.
+    #[tokio::test]
+    async fn settlement_callback_repeated_is_idempotent_after_admin_settle() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let hold_hash = "71".repeat(32);
+        let order = dispute_with_invoice(
+            ctx.pool(),
+            seller,
+            buyer,
+            Some(ADMIN_TEST_INVOICE),
+            Some(hold_hash.as_str()),
+        )
+        .await;
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+        let mut escrow = SettleOkEscrow;
+        admin_settle_action(
+            &ctx,
+            settle_msg(order.id),
+            &admin_event(admin.public_key()),
+            &admin,
+            &mut escrow,
+        )
+        .await
+        .unwrap();
+
+        let first = actions_for_order(order.id).await;
+        crate::flow::hold_invoice_settlement(&hold_hash, ctx.pool(), None, &admin)
+            .await
+            .unwrap();
+        crate::flow::hold_invoice_settlement(&hold_hash, ctx.pool(), None, &admin)
+            .await
+            .unwrap();
+        let second = actions_for_order(order.id).await;
+        assert_eq!(first, second, "a repeated callback must add nothing");
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::SettledHoldInvoice.to_string());
+    }
+
+    /// Escrow stub that settles, then makes the row look like another
+    /// payout owns it: status `settled-hold-invoice` with a *foreign* payout
+    /// hash. The admin's UPDATE then matches zero rows, but the row is not
+    /// the callback's shape for this invoice — the admin must stop at the
+    /// early return and send nothing.
+    struct ForeignHashEscrow {
+        pool: Arc<SqlitePool>,
+        order_id: uuid::Uuid,
+    }
+
+    #[async_trait]
+    impl crate::escrow::EscrowBackend for ForeignHashEscrow {
+        async fn create_hold_invoice(
+            &mut self,
+            _description: &str,
+            _amount: i64,
+        ) -> Result<(String, Vec<u8>, Vec<u8>), MostroError> {
+            Ok(("lnbc1".to_string(), vec![0u8; 32], vec![1u8; 32]))
+        }
+
+        async fn settle_hold_invoice(&mut self, _preimage: &str) -> Result<(), MostroError> {
+            let updated = sqlx::query(
+                "UPDATE orders SET status = ?, hold_settled_at = ?, payout_payment_hash = ? \
+                 WHERE id = ? AND status IN (?, ?)",
+            )
+            .bind(Status::SettledHoldInvoice.to_string())
+            .bind(chrono::Utc::now().timestamp())
+            .bind("zz".repeat(32))
+            .bind(self.order_id)
+            .bind(Status::FiatSent.to_string())
+            .bind(Status::Dispute.to_string())
+            .execute(self.pool.as_ref())
+            .await
+            .unwrap();
+            assert_eq!(updated.rows_affected(), 1, "foreign winner took the row");
+            Ok(())
+        }
+
+        async fn cancel_hold_invoice(&mut self, _hash: &str) -> Result<(), MostroError> {
+            Ok(())
+        }
+    }
+
+    impl crate::app::bond::slash::SettleLightning for ForeignHashEscrow {
+        fn settle_hold_invoice<'a>(
+            &'a mut self,
+            _preimage: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), MostroError>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// A zero-row UPDATE is only "the callback won" when the row is
+    /// `settled-hold-invoice` with the payout hash of *our* buyer invoice.
+    /// A foreign payout hash (another invoice claimed the row) is NOT the
+    /// callback's shape: the admin stops at the early return and does not
+    /// send anything.
+    #[tokio::test]
+    async fn admin_settle_stops_when_a_concurrent_settler_has_a_different_hash() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let order = dispute_with_invoice(
+            ctx.pool(),
+            seller,
+            buyer,
+            Some(ADMIN_TEST_INVOICE),
+            Some("72".repeat(32).as_str()),
+        )
+        .await;
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+        let mut escrow = ForeignHashEscrow {
+            pool: pool.clone(),
+            order_id: order.id,
+        };
+
+        let result = admin_settle_action(
+            &ctx,
+            settle_msg(order.id),
+            &admin_event(admin.public_key()),
+            &admin,
+            &mut escrow,
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "the handler returns Ok after the early return: {result:?}"
+        );
+
+        // The order carries the foreign payout hash and nothing was sent by
+        // the admin (no AdminSettled fan-out, no dispute close).
+        assert_eq!(
+            payout_hash_of(ctx.pool(), order.id).await.as_deref(),
+            Some("zz".repeat(32).as_str()),
+            "the foreign winner's hash must stand"
+        );
+        let actions = actions_for_order(order.id).await;
+        assert!(
+            !actions.contains(&Action::AdminSettled),
+            "the admin must not send AdminSettled when the row is not its callback's shape: {actions:?}"
+        );
     }
 
     /// A genuine dispute settle reaches `settle_seller_hold_invoice`, which

@@ -268,7 +268,7 @@ impl AdminServiceImpl {
         );
         let ctx = self.app_context(nostr_client, settings);
         let mut ln_client = self.ln_client.lock().await;
-        admin_settle_action(&ctx, msg, &event, &self.keys, &mut ln_client)
+        admin_settle_action(&ctx, msg, &event, &self.keys, &mut *ln_client)
             .await
             .map_err(|e| format!("Admin settle failed: {}", e))?;
 
