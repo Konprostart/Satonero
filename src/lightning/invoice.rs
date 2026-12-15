@@ -15,7 +15,13 @@ use std::str::FromStr;
 fn currency_for_network(network: &str) -> Option<Currency> {
     match network {
         "mainnet" => Some(Currency::Bitcoin),
-        "testnet" => Some(Currency::BitcoinTestnet),
+        // BOLT11 has no separate prefix for testnet4 (it shares the testnet
+        // `tb` / `lntb` prefix — the lightning-invoice crate has no `Currency`
+        // variant for it either), so testnet4 invoices are `BitcoinTestnet`.
+        // LND reports the chain name as `testnet4`; mapping it here keeps the
+        // buyer-invoice currency check active on that chain instead of
+        // skipping it (the `None` fallback skips the check).
+        "testnet" | "testnet4" => Some(Currency::BitcoinTestnet),
         "regtest" => Some(Currency::Regtest),
         "signet" => Some(Currency::Signet),
         "simnet" => Some(Currency::Simnet),
@@ -489,11 +495,96 @@ mod tests {
             currency_for_network("testnet"),
             Some(Currency::BitcoinTestnet)
         );
+        // LND reports the chain as `testnet4`; BOLT11 has no dedicated prefix
+        // for it (same `tb`/`lntb` as testnet3), so it is BitcoinTestnet — and
+        // mapping it keeps the buyer-invoice currency check ACTIVE on that
+        // chain instead of skipping it.
+        assert_eq!(
+            currency_for_network("testnet4"),
+            Some(Currency::BitcoinTestnet)
+        );
         assert_eq!(currency_for_network("regtest"), Some(Currency::Regtest));
         assert_eq!(currency_for_network("signet"), Some(Currency::Signet));
         assert_eq!(currency_for_network("simnet"), Some(Currency::Simnet));
-        // An unmapped name skips the check instead of blocking trading.
-        assert_eq!(currency_for_network("testnet4"), None);
+        // A genuinely unknown / unmapped name skips the check instead of
+        // blocking trading.
+        assert_eq!(currency_for_network("liquid"), None);
+        assert_eq!(currency_for_network(""), None);
+    }
+
+    /// A testnet4 node must reject an invoice from another chain (e.g. a
+    /// mainnet `lnbc` invoice) instead of skipping the currency check — the
+    /// regression this mapping closes. `invoice_currency_is_payable` is the
+    /// same predicate `validate_payout_invoice` uses with `node_currency()`.
+    #[test]
+    fn testnet4_node_rejects_a_foreign_currency_invoice() {
+        let testnet4 = currency_for_network("testnet4").expect("testnet4 must be mapped now");
+        let testnet4_invoice = build_test_invoice_with(
+            Some(1_000_000),
+            3_600,
+            testnet4.clone(),
+            DEFAULT_TEST_CLTV_DELTA,
+        );
+        let decoded = decode_invoice(&testnet4_invoice).expect("testnet4 invoice must decode");
+        assert!(
+            invoice_currency_is_payable(&decoded, Some(testnet4.clone())),
+            "a testnet4 invoice must be payable on a testnet4 node"
+        );
+
+        for foreign in [
+            Currency::Bitcoin,
+            Currency::Regtest,
+            Currency::Signet,
+            Currency::Simnet,
+        ] {
+            let invoice = build_test_invoice_with(
+                Some(1_000_000),
+                3_600,
+                foreign.clone(),
+                DEFAULT_TEST_CLTV_DELTA,
+            );
+            let decoded = decode_invoice(&invoice).expect("foreign invoice must decode");
+            assert!(
+                !invoice_currency_is_payable(&decoded, Some(testnet4.clone())),
+                "{foreign:?} must not be payable on a testnet4 node"
+            );
+        }
+    }
+
+    /// `validate_payout_invoice` on a testnet4 node: an invoice from another
+    /// chain is rejected at validation time (the check is no longer skipped).
+    /// The node's chain is not driven here (LN_STATUS is a process-wide
+    /// OnceLock); the pure predicate above is exercised per currency, and
+    /// this covers the shared rule set (`invoice_currency_is_payable` with
+    /// the mapped currency, CLTV and expiry).
+    #[test]
+    fn testnet4_currency_mapping_keeps_payout_validation_rules() {
+        let testnet4 = currency_for_network("testnet4").unwrap();
+        let good = build_test_invoice_with(
+            Some(1_000_000),
+            3_600,
+            testnet4.clone(),
+            DEFAULT_TEST_CLTV_DELTA,
+        );
+        let decoded = decode_invoice(&good).unwrap();
+        assert!(invoice_currency_is_payable(
+            &decoded,
+            Some(testnet4.clone())
+        ));
+
+        let mainnet = build_test_invoice_with(
+            Some(1_000_000),
+            3_600,
+            Currency::Bitcoin,
+            DEFAULT_TEST_CLTV_DELTA,
+        );
+        let decoded = decode_invoice(&mainnet).unwrap();
+        assert!(
+            !invoice_currency_is_payable(&decoded, Some(testnet4)),
+            "a mainnet invoice must fail the testnet4 currency check"
+        );
+        // The unmapped-chain fallback stays skip-the-check (None), unchanged.
+        assert!(invoice_currency_is_payable(&decoded, None));
     }
 
     /// The reason `validate_payout_invoice` exists apart from
