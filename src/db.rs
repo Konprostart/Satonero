@@ -1292,42 +1292,112 @@ pub async fn find_failed_payment(pool: &SqlitePool) -> Result<Vec<Order>, Mostro
 /// reconciliation ignore a just-claimed payout until LND has surely registered
 /// it (grace window).
 ///
-/// # Token caveats (wall-clock, not monotonic)
+/// # Token
 ///
-/// The token is `Utc::now().timestamp()`, which makes it *nearly* an
-/// identity, not exactly one:
-/// - **1-second resolution.** A claim released and re-claimed within the same
-///   second yields an identical token, so a stale caller's release or touch
-///   can match the newer claim. Not exploitable: every claim CAS also matches
-///   on `payout_payment_hash`, so a same-token collision implies the same
-///   invoice, and LND's duplicate rejection covers a re-send of it.
-/// - **Backward clock steps.** `find_inflight_payouts` filters on
-///   `payout_claimed_at <= now - grace`, so an NTP step backwards can make a
-///   just-stamped claim immediately reconcilable. In practice the dispatch
-///   task's queue heartbeat re-stamps the claim well inside the grace window,
-///   which bounds the exposure.
+/// The identity token is `payout_claim_seq`, a per-order monotonic sequence
+/// bumped inside the same atomic UPDATE that wins the claim (and inside the
+/// reclaim and heartbeat refreshes too). It never repeats, even when two
+/// claims land in the same wall-clock second or across a release that resets
+/// `payout_claimed_at` to NULL, so a stale caller's touch/clear/fail scoped
+/// to the previous token always loses.
 ///
-/// The clean fix — a monotonic per-order sequence as the identity token, with
-/// wall-clock kept only for the grace window — needs a migration and a change
-/// to every claim CAS, and is deliberately left as future work.
+/// `payout_claimed_at` is kept as a wall-clock stamp and is used only for the
+/// reconciliation grace window (`find_inflight_payouts`):
+/// - **Backward clock steps.** `payout_claimed_at <= now - grace` means an
+///   NTP step backwards can make a just-stamped claim immediately
+///   reconcilable. The dispatch task's queue heartbeat re-stamps the claim
+///   well inside the grace window, which bounds the exposure.
 pub async fn claim_order_payout(
     pool: &SqlitePool,
     order_id: Uuid,
     payment_hash: &str,
 ) -> Result<Option<i64>, MostroError> {
     let claimed_at = chrono::Utc::now().timestamp();
-    let result = sqlx::query(
-        "UPDATE orders SET payout_payment_hash = ?1, payout_claimed_at = ?2 \
-         WHERE id = ?3 AND payout_payment_hash IS NULL AND status = 'settled-hold-invoice'",
+    // Two sanctioned ways to take the claim, both settled by this one
+    // statement so only one writer can ever win it:
+    //
+    // - `payout_payment_hash IS NULL` — the ordinary first claim: the hash
+    //   and the claim land together.
+    // - `payout_payment_hash = ?1 AND payout_claimed_at IS NULL` — the
+    //   recovery claim: the settlement recovery already wrote this exact
+    //   hash (it is the payout invoice's), but never claimed it. Same hash
+    //   only: a row carrying a *different* hash belongs to another payout
+    //   and must not be taken over.
+    //
+    // `COALESCE` keeps the stored hash when there is one, so the recovery
+    // path stamps only `payout_claimed_at` and never rewrites the hash.
+    // `payout_claimed_at` stays the wall-clock stamp the grace filter reads;
+    // `payout_claim_seq` is the claim's identity token, bumped in the same
+    // UPDATE so no two claims — even in the same second, or across a release
+    // that resets the timestamp to NULL — ever share a token.
+    let seq: Option<i64> = sqlx::query_scalar(
+        "UPDATE orders \
+         SET payout_payment_hash = COALESCE(payout_payment_hash, ?1), payout_claimed_at = ?2, \
+             payout_claim_seq = COALESCE(payout_claim_seq, 0) + 1 \
+         WHERE id = ?3 AND status = 'settled-hold-invoice' \
+           AND (payout_payment_hash IS NULL \
+                OR (payout_payment_hash = ?1 AND payout_claimed_at IS NULL)) \
+         RETURNING payout_claim_seq",
     )
     .bind(payment_hash)
     .bind(claimed_at)
     .bind(order_id)
-    .execute(pool)
+    .fetch_optional(pool)
     .await
     .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    Ok(seq)
+}
 
-    Ok((result.rows_affected() > 0).then_some(claimed_at))
+/// Take over a payout claim that has gone stale.
+///
+/// Called only after LND has been asked and says it has *no record* of the
+/// payment (`lookup_payment == Ok(None)`) — the case where a claim was
+/// stamped, the send never reached LND (a crash between the claim and
+/// `SendPaymentV2`, or a payment LND later pruned), and nobody is going to
+/// resolve it otherwise. `find_inflight_payouts` only hands out rows whose
+/// `payout_claimed_at` is at or before `claimed_before`, so by the time this
+/// runs the grace window has already elapsed.
+///
+/// Atomic on the exact claim it replaces:
+///
+/// - the payment hash must match (`payout_payment_hash = ?1`) — a row
+///   carrying another payout's hash is not ours to take;
+/// - `payout_claim_seq` must still be the token the caller observed (`=?4`)
+///   — a concurrent reclaimer, a heartbeat refresh or a fresh claim that
+///   landed between the caller's read and this write makes `rows_affected`
+///   zero and the caller backs off. The token is the monotonic sequence, not
+///   the wall-clock stamp: a reclaim in the same second as the claim it
+///   replaces still gets a different token (`payout_claim_seq + 1`).
+///
+/// `payout_payment_hash` is untouched: the recovery resends the *same*
+/// payment hash, never a different one.
+pub async fn reclaim_order_payout(
+    pool: &SqlitePool,
+    order_id: Uuid,
+    payment_hash: &str,
+    previous_claim_seq: i64,
+) -> Result<Option<i64>, MostroError> {
+    let reclaimed_at = chrono::Utc::now().timestamp();
+    // Compare-and-swap on the *sequence*, not the timestamp: a reclaim in the
+    // same wall-clock second as the claim it replaces must still get a token
+    // nobody else holds (`payout_claim_seq + 1`), or a stale caller's
+    // touch/clear/fail scoped to the old token would match the new claim.
+    // `payout_claimed_at` is restamped to `now` so the grace window restarts.
+    let seq: Option<i64> = sqlx::query_scalar(
+        "UPDATE orders \
+         SET payout_claimed_at = ?1, payout_claim_seq = COALESCE(payout_claim_seq, 0) + 1 \
+         WHERE id = ?2 AND status = 'settled-hold-invoice' \
+           AND payout_payment_hash = ?3 AND payout_claim_seq = ?4 \
+         RETURNING payout_claim_seq",
+    )
+    .bind(reclaimed_at)
+    .bind(order_id)
+    .bind(payment_hash)
+    .bind(previous_claim_seq)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    Ok(seq)
 }
 
 /// Re-validate ownership of a payout claim and refresh its timestamp, as one
@@ -1363,19 +1433,23 @@ pub async fn touch_order_payout_claim(
     claimed_at: Option<i64>,
 ) -> Result<Option<i64>, MostroError> {
     let refreshed_at = chrono::Utc::now().timestamp();
-    let result = sqlx::query(
-        "UPDATE orders SET payout_claimed_at = ?1 \
-         WHERE id = ?2 AND payout_payment_hash = ?3 AND payout_claimed_at IS ?4 \
-           AND status = 'settled-hold-invoice'",
+    // The refresh is a new claim identity too: bump the sequence so a stale
+    // snapshot of the previous token can never match the refreshed claim.
+    let seq: Option<i64> = sqlx::query_scalar(
+        "UPDATE orders \
+         SET payout_claimed_at = ?1, payout_claim_seq = COALESCE(payout_claim_seq, 0) + 1 \
+         WHERE id = ?2 AND payout_payment_hash = ?3 AND payout_claim_seq IS ?4 \
+           AND status = 'settled-hold-invoice' \
+         RETURNING payout_claim_seq",
     )
     .bind(refreshed_at)
     .bind(order_id)
     .bind(payment_hash)
     .bind(claimed_at)
-    .execute(pool)
+    .fetch_optional(pool)
     .await
     .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
-    Ok((result.rows_affected() > 0).then_some(refreshed_at))
+    Ok(seq)
 }
 
 /// Clear the in-flight payout marker for `order_id` after a successful terminal
@@ -1400,7 +1474,7 @@ pub async fn clear_order_payout(
 ) -> Result<bool, MostroError> {
     let result = sqlx::query(
         "UPDATE orders SET payout_payment_hash = NULL, payout_claimed_at = NULL \
-         WHERE id = ?1 AND payout_payment_hash = ?2 AND payout_claimed_at IS ?3",
+         WHERE id = ?1 AND payout_payment_hash = ?2 AND payout_claim_seq IS ?3",
     )
     .bind(order_id)
     .bind(payment_hash)
@@ -1426,8 +1500,9 @@ pub async fn fail_order_payout(
     claimed_at: Option<i64>,
 ) -> Result<bool, MostroError> {
     let result = sqlx::query(
-        "UPDATE orders SET payout_payment_hash = NULL, payout_claimed_at = NULL, failed_payment = true \
-         WHERE id = ?1 AND payout_payment_hash = ?2 AND payout_claimed_at IS ?3",
+        "UPDATE orders SET payout_payment_hash = NULL, payout_claimed_at = NULL, \
+                failed_payment = true \
+         WHERE id = ?1 AND payout_payment_hash = ?2 AND payout_claim_seq IS ?3",
     )
     .bind(order_id)
     .bind(payment_hash)
@@ -1458,13 +1533,34 @@ pub async fn mark_payout_deferred(pool: &SqlitePool, order_id: Uuid) -> Result<b
     Ok(result.rows_affected() > 0)
 }
 
+/// The payout marker (`payout_payment_hash`) currently stored for `order_id`,
+/// or `None` when the order has no payout in flight. The column is not part
+/// of `mostro_core::order::Order`, so callers that hold an in-memory `Order`
+/// and need the durable marker (the entry reconciliation in `do_payment`)
+/// read it here.
+pub async fn order_payout_hash(
+    pool: &SqlitePool,
+    order_id: Uuid,
+) -> Result<Option<String>, MostroError> {
+    let hash: Option<Option<String>> =
+        sqlx::query_scalar("SELECT payout_payment_hash FROM orders WHERE id = ?1")
+            .bind(order_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    Ok(hash.flatten())
+}
+
 /// Orders with a buyer payout in flight (marker set) that are old enough to
 /// reconcile: only those claimed at or before `claimed_before` (unix seconds)
 /// are returned, so a payout still inside its grace window — where LND may not
 /// have registered it yet — is never reconciled and mistaken for lost. Rows
 /// predating the `payout_claimed_at` column (NULL) are always eligible.
-/// Returns `(order_id, payout_payment_hash, payout_claimed_at)` tuples so the
-/// caller can scope its release to the exact claim it observed.
+/// Returns `(order_id, payout_payment_hash, payout_claim_seq)` tuples: the
+/// third element is the claim's identity token (the monotonic sequence, not
+/// the wall-clock stamp) so the caller can scope its release to the exact
+/// claim it observed. `None` is a recovery row (`payout_claimed_at NULL`,
+/// never claimed) — the caller takes the recovery claim.
 ///
 /// Note: the `status = 'settled-hold-invoice'` filter means a marker left on an
 /// order that has since moved to a terminal status (e.g. `Success` when the
@@ -1478,7 +1574,7 @@ pub async fn find_inflight_payouts(
 ) -> Result<Vec<(Uuid, String, Option<i64>)>, MostroError> {
     let rows = sqlx::query(
         r#"
-          SELECT id, payout_payment_hash, payout_claimed_at
+          SELECT id, payout_payment_hash, payout_claim_seq
           FROM orders
           WHERE payout_payment_hash IS NOT NULL AND status == 'settled-hold-invoice'
             AND (payout_claimed_at IS NULL OR payout_claimed_at <= ?1)
@@ -1497,10 +1593,10 @@ pub async fn find_inflight_payouts(
         let hash: String = row
             .try_get("payout_payment_hash")
             .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
-        let claimed_at: Option<i64> = row
-            .try_get("payout_claimed_at")
+        let claim_seq: Option<i64> = row
+            .try_get("payout_claim_seq")
             .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
-        out.push((id, hash, claimed_at));
+        out.push((id, hash, claim_seq));
     }
     Ok(out)
 }
@@ -2524,12 +2620,9 @@ mod tests {
     }
 
     /// Create the orders table matching the production schema (base + dev_fee migration)
-    async fn setup_orders_db() -> Result<SqlitePool, Error> {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect(TEST_DB_URL)
-            .await?;
-
+    /// Create the `orders` schema (and the tables its queries join) on an
+    /// existing pool. Shared by the in-memory and file-backed test pools.
+    async fn setup_orders_schema(pool: &SqlitePool) -> Result<(), Error> {
         sqlx::query(
             r#"
             CREATE TABLE IF NOT EXISTS orders (
@@ -2585,11 +2678,12 @@ mod tests {
                 cashu_escrow_locked_at integer,
                 payout_payment_hash char(64),
                 payout_claimed_at integer,
+                payout_claim_seq integer,
                 hold_settled_at integer
             )
             "#,
         )
-        .execute(&pool)
+        .execute(pool)
         .await?;
 
         // Payer declarations: `update_order_to_initial_state` voids the
@@ -2606,7 +2700,7 @@ mod tests {
             )
             "#,
         )
-        .execute(&pool)
+        .execute(pool)
         .await?;
 
         // `bonds` subset: the terminal-status filters join against it via
@@ -2632,9 +2726,18 @@ mod tests {
             )
             "#,
         )
-        .execute(&pool)
+        .execute(pool)
         .await?;
 
+        Ok(())
+    }
+
+    async fn setup_orders_db() -> Result<SqlitePool, Error> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(TEST_DB_URL)
+            .await?;
+        setup_orders_schema(&pool).await?;
         Ok(pool)
     }
 
@@ -4644,6 +4747,40 @@ mod tests {
 
     // -- Tests for the in-flight payout marker --
 
+    /// A file-backed pool with several connections, so two callers can race
+    /// the same row on separate connections instead of being serialized by the
+    /// single-connection in-memory pool. The file lives in the OS temp dir
+    /// (not the repo) and is removed on drop.
+    struct SharedFilePool {
+        pool: SqlitePool,
+        path: std::path::PathBuf,
+    }
+
+    impl Drop for SharedFilePool {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    /// The backfill statement exactly as the migration runs it.
+    const BACKFILL_CLAIM_SEQ_SQL: &str = "UPDATE orders
+        SET payout_claim_seq = 1
+        WHERE payout_payment_hash IS NOT NULL
+          AND payout_claimed_at IS NOT NULL
+          AND payout_claim_seq IS NULL";
+
+    async fn setup_shared_orders_db() -> SharedFilePool {
+        let path =
+            std::env::temp_dir().join(format!("satonero-reclaim-{}.sqlite", uuid::Uuid::new_v4()));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect(&format!("sqlite://{}?mode=rwc", path.display()))
+            .await
+            .unwrap();
+        setup_orders_schema(&pool).await.unwrap();
+        SharedFilePool { pool, path }
+    }
+
     async fn insert_settled_order(pool: &SqlitePool, id: uuid::Uuid, status: &str) {
         sqlx::query(
             r#"INSERT INTO orders (id, kind, event_id, status, premium, payment_method,
@@ -4699,6 +4836,528 @@ mod tests {
         assert_eq!(
             payout_hash_of(&pool, id).await.as_deref(),
             Some(hash.as_str())
+        );
+    }
+
+    /// The recovery claim: the settlement recovery wrote the payout hash but
+    /// never claimed it (`payout_claimed_at IS NULL`). One more `claim_order_payout`
+    /// with that same hash must take the claim, leaving the hash in place.
+    #[tokio::test]
+    async fn test_claim_order_payout_takes_a_recovery_claim_on_its_own_hash() {
+        let pool = setup_orders_db().await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        insert_settled_order(&pool, id, "settled-hold-invoice").await;
+
+        let hash = "e".repeat(64);
+        // A recovery row: hash written (as the settlement recovery does), no
+        // claim timestamp.
+        sqlx::query("UPDATE orders SET payout_payment_hash = ?1 WHERE id = ?2")
+            .bind(&hash)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let claimed = super::claim_order_payout(&pool, id, &hash).await.unwrap();
+        assert!(claimed.is_some(), "the recovery claim must be taken");
+        assert_eq!(
+            payout_hash_of(&pool, id).await.as_deref(),
+            Some(hash.as_str()),
+            "the hash must not be rewritten"
+        );
+
+        // And a second recovery claim loses: the claim is stamped.
+        assert!(
+            super::claim_order_payout(&pool, id, &hash)
+                .await
+                .unwrap()
+                .is_none(),
+            "a second recovery claim must lose"
+        );
+    }
+
+    /// Recovery claim with a *different* hash must lose: the row belongs to
+    /// another payout and must never be taken over.
+    #[tokio::test]
+    async fn test_claim_order_payout_refuses_recovery_on_a_foreign_hash() {
+        let pool = setup_orders_db().await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        insert_settled_order(&pool, id, "settled-hold-invoice").await;
+
+        let stored = "f".repeat(64);
+        sqlx::query("UPDATE orders SET payout_payment_hash = ?1 WHERE id = ?2")
+            .bind(&stored)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert!(
+            super::claim_order_payout(&pool, id, &"1".repeat(64))
+                .await
+                .unwrap()
+                .is_none(),
+            "a claim with another invoice's hash must be refused"
+        );
+        assert_eq!(
+            payout_hash_of(&pool, id).await.as_deref(),
+            Some(stored.as_str()),
+            "the stored hash must be untouched"
+        );
+    }
+
+    /// A stale claim is taken over atomically against the exact value
+    /// observed: the new timestamp is returned and the hash is unchanged.
+    #[tokio::test]
+    async fn test_reclaim_order_payout_takes_over_a_stale_claim() {
+        let pool = setup_orders_db().await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        insert_settled_order(&pool, id, "settled-hold-invoice").await;
+
+        let hash = "2".repeat(64);
+        let stale = 1_000_i64;
+        sqlx::query(
+            "UPDATE orders SET payout_payment_hash = ?1, payout_claimed_at = ?2, \
+                    payout_claim_seq = ?2 WHERE id = ?3",
+        )
+        .bind(&hash)
+        .bind(stale)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let taken = super::reclaim_order_payout(&pool, id, &hash, stale)
+            .await
+            .unwrap()
+            .expect("a stale claim must be taken over");
+        assert!(taken > stale, "the new claim must move forward");
+
+        let stored: (Option<String>, Option<i64>) =
+            sqlx::query_as("SELECT payout_payment_hash, payout_claim_seq FROM orders WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored.0.as_deref(), Some(hash.as_str()), "hash unchanged");
+        assert_eq!(stored.1, Some(taken));
+        assert_eq!(seq_of(&pool, id).await, Some(taken), "the token is the seq");
+        assert!(
+            claimed_at_of(&pool, id).await > Some(stale),
+            "the wall-clock grace stamp was restamped too"
+        );
+    }
+
+    /// The same-second token collision the old code had: `reclaim` stamped
+    /// `Utc::now().timestamp()`, so a reclaim in the same second as the claim
+    /// returned the *identical* token, and a stale caller's touch/clear/fail
+    /// (scoped to it) still matched the new claim. The identity token is now
+    /// the monotonic `payout_claim_seq`: two claims inside one second get
+    /// different tokens, and the stale token loses every scoped CAS.
+    #[tokio::test]
+    async fn test_reclaim_in_the_same_second_yields_a_different_token() {
+        let pool = setup_orders_db().await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        let hash = "8a".repeat(32);
+        let now = chrono::Utc::now().timestamp();
+        insert_inflight_order(&pool, id, &hash, Some(now)).await;
+        let old_token = seq_of(&pool, id).await.expect("a claim has a token");
+
+        // Reclaim in the very same wall-clock second (`now` is the same value
+        // both statements see — there is no clock advance here).
+        let new_token = super::reclaim_order_payout(&pool, id, &hash, old_token)
+            .await
+            .unwrap()
+            .expect("the observed claim is still the one: reclaim must win");
+        assert_ne!(
+            new_token, old_token,
+            "a same-second reclaim must not hand back the identical token"
+        );
+
+        // The stale token is dead: touch, clear and fail scoped to it lose.
+        assert!(
+            super::touch_order_payout_claim(&pool, id, &hash, Some(old_token))
+                .await
+                .unwrap()
+                .is_none(),
+            "touch with the stale token must lose"
+        );
+        assert!(
+            !super::clear_order_payout(&pool, id, &hash, Some(old_token))
+                .await
+                .unwrap(),
+            "clear with the stale token must lose"
+        );
+        assert!(
+            !super::fail_order_payout(&pool, id, &hash, Some(old_token))
+                .await
+                .unwrap(),
+            "fail with the stale token must lose"
+        );
+        assert_eq!(
+            seq_of(&pool, id).await,
+            Some(new_token),
+            "the reclaimed claim survives every stale CAS"
+        );
+        assert_eq!(
+            payout_hash_of(&pool, id).await.as_deref(),
+            Some(hash.as_str()),
+            "the payment hash is never touched"
+        );
+    }
+
+    /// The same monotonic identity on a fresh claim and a heartbeat refresh:
+    /// neither may return a token that the previous statement already stored
+    /// in the same second — including across a release.
+    #[tokio::test]
+    async fn test_claim_and_heartbeat_tokens_are_monotonic_within_a_second() {
+        let pool = setup_orders_db().await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        let hash = "8b".repeat(32);
+        insert_inflight_order(&pool, id, &hash, Some(1_000)).await;
+
+        let first = super::touch_order_payout_claim(&pool, id, &hash, Some(1_000))
+            .await
+            .unwrap()
+            .expect("the owner keeps its claim");
+        let second = super::touch_order_payout_claim(&pool, id, &hash, Some(first))
+            .await
+            .unwrap()
+            .expect("the refreshed owner keeps its claim");
+        assert!(
+            second > first,
+            "a same-second refresh must produce a new token ({first} -> {second})"
+        );
+
+        // Release and re-claim in the same second: the token of the released
+        // claim must not work against the fresh claim.
+        assert!(super::fail_order_payout(&pool, id, &hash, Some(second))
+            .await
+            .unwrap());
+        let re_claimed = super::claim_order_payout(&pool, id, &hash)
+            .await
+            .unwrap()
+            .expect("a released order can be claimed again");
+        assert_ne!(
+            re_claimed, second,
+            "the fresh claim must not reuse the token of the released claim"
+        );
+    }
+
+    /// P1: legacy claim from before `payout_claim_seq` existed —
+    /// `settled-hold-invoice` row with a payout hash and a claim timestamp
+    /// but a NULL sequence. Without the backfill the reconcile can never
+    /// reclaim it (`reclaim_order_payout` matches on `payout_claim_seq = ?`,
+    /// and a NULL reads as "never claimed"). The migration's backfill gives
+    /// those rows a token; afterwards the reclaim works and the hash and the
+    /// timestamp history are untouched.
+    #[tokio::test]
+    async fn test_legacy_claim_backfill_restores_the_reclaim_path() {
+        let pool = setup_orders_db().await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        let hash = "9a".repeat(32);
+        let claimed_at = 1_000_i64;
+        // A pre-migration row: hash + claimed timestamp, no sequence.
+        insert_settled_order(&pool, id, "settled-hold-invoice").await;
+        sqlx::query(
+            "UPDATE orders SET payout_payment_hash = ?1, payout_claimed_at = ?2 WHERE id = ?3",
+        )
+        .bind(&hash)
+        .bind(claimed_at)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(seq_of(&pool, id).await, None, "legacy row has no sequence");
+
+        // The backfill statement from the migration.
+        let backfilled = sqlx::query(BACKFILL_CLAIM_SEQ_SQL)
+            .execute(&pool)
+            .await
+            .unwrap()
+            .rows_affected();
+        assert_eq!(backfilled, 1, "the legacy claim must get a token");
+        let seq = seq_of(&pool, id).await.expect("backfilled claim has a seq");
+        assert!(seq >= 1, "the token must be usable in a CAS");
+
+        // The reclaim (the NotFound path of reconciliation) now works on it.
+        let reclaimed = super::reclaim_order_payout(&pool, id, &hash, seq)
+            .await
+            .unwrap()
+            .expect("a backfilled claim must be reclaimable");
+        assert!(reclaimed > seq, "the reclaim must advance the token");
+        assert_eq!(
+            payout_hash_of(&pool, id).await.as_deref(),
+            Some(hash.as_str()),
+            "the backfill and the reclaim must not touch the payment hash"
+        );
+        assert!(
+            claimed_at_of(&pool, id).await.is_some(),
+            "the claim timestamp history is kept (only restamped by reclaim)"
+        );
+    }
+
+    /// P1: the backfill must not blind-fill every hash. A recovery row (hash
+    /// written by the settlement recovery, never claimed — `payout_claimed_at`
+    /// NULL) keeps its NULL sequence so `claim_order_payout` takes it over as
+    /// the recovery claim; a row with no hash is not a claim at all; and a row
+    /// that already has a sequence is left alone.
+    #[tokio::test]
+    async fn test_legacy_backfill_only_touches_claimed_rows() {
+        let pool = setup_orders_db().await.unwrap();
+
+        // Recovery row: hash, no claim timestamp, no sequence.
+        let recovery = uuid::Uuid::new_v4();
+        insert_inflight_order(&pool, recovery, &"9b".repeat(32), None).await;
+
+        // A normal unclaimed order (no hash at all).
+        let unmarked = uuid::Uuid::new_v4();
+        insert_settled_order(&pool, unmarked, "settled-hold-invoice").await;
+
+        // A row that already has a sequence (claimed after the migration).
+        let modern = uuid::Uuid::new_v4();
+        insert_inflight_order(&pool, modern, &"9c".repeat(32), Some(1_200)).await;
+        let modern_seq = seq_of(&pool, modern).await.expect("modern claim has seq");
+
+        // A finished trade (success) that still carries a hash and timestamp.
+        let finished = uuid::Uuid::new_v4();
+        insert_settled_order(&pool, finished, "success").await;
+        sqlx::query(
+            "UPDATE orders SET payout_payment_hash = ?1, payout_claimed_at = ?2 WHERE id = ?3",
+        )
+        .bind("9d".repeat(32))
+        .bind(1_500_i64)
+        .bind(finished)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let backfilled = sqlx::query(BACKFILL_CLAIM_SEQ_SQL)
+            .execute(&pool)
+            .await
+            .unwrap()
+            .rows_affected();
+
+        assert_eq!(
+            seq_of(&pool, recovery).await,
+            None,
+            "a recovery row stays unclaimed (NULL seq) for the recovery claim"
+        );
+        assert_eq!(
+            seq_of(&pool, unmarked).await,
+            None,
+            "a row with no payout hash is not a claim"
+        );
+        assert_eq!(
+            seq_of(&pool, modern).await,
+            Some(modern_seq),
+            "an existing sequence must not be overwritten"
+        );
+        // Exactly the one row that had a hash AND a claim timestamp (the
+        // finished trade) is backfilled. Its token is inert — a finished trade
+        // never reaches reconcile (`find_inflight_payouts` requires
+        // settled-hold-invoice) — but the count pins the predicate: the
+        // recovery row (NULL timestamp) and the modern row (already a seq)
+        // are not touched, and a row without a hash is not a claim at all.
+        assert_eq!(backfilled, 1, "only rows with hash AND claim timestamp");
+
+        // The recovery row can still be taken by the recovery claim.
+        let claimed = super::claim_order_payout(&pool, recovery, &"9b".repeat(32))
+            .await
+            .unwrap()
+            .expect("the recovery claim must still work for a NULL-seq row");
+        assert_eq!(seq_of(&pool, recovery).await, Some(claimed));
+    }
+
+    /// A concurrent reclaimer with the same observed value loses: only one
+    /// `UPDATE ... WHERE payout_claimed_at = ?4` can match.
+    #[tokio::test]
+    async fn test_reclaim_order_payout_only_one_concurrent_wins() {
+        let pool = setup_orders_db().await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        insert_settled_order(&pool, id, "settled-hold-invoice").await;
+
+        let hash = "3".repeat(64);
+        let stale = 1_000_i64;
+        sqlx::query(
+            "UPDATE orders SET payout_payment_hash = ?1, payout_claimed_at = ?2, \
+                    payout_claim_seq = ?2 WHERE id = ?3",
+        )
+        .bind(&hash)
+        .bind(stale)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Two reclaimers with the same observed value.
+        let a = super::reclaim_order_payout(&pool, id, &hash, stale)
+            .await
+            .unwrap();
+        let b = super::reclaim_order_payout(&pool, id, &hash, stale)
+            .await
+            .unwrap();
+        assert!(a.is_some(), "the first reclaimer must win");
+        assert!(
+            b.is_none(),
+            "the second reclaimer must lose - the claim already moved"
+        );
+    }
+
+    /// A *real* parallel race: two spawned tasks on separate connections of a
+    /// shared file-backed database both try to take the same stale claim at
+    /// the same time, synchronized on a barrier so neither runs before the
+    /// other is ready. Exactly one must win, and the stored token must be the
+    /// winner's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_reclaim_order_payout_parallel_race_has_one_winner() {
+        let shared = setup_shared_orders_db().await;
+        let id = uuid::Uuid::new_v4();
+        insert_settled_order(&shared.pool, id, "settled-hold-invoice").await;
+
+        let hash = "7".repeat(64);
+        let stale = 1_000_i64;
+        sqlx::query(
+            "UPDATE orders SET payout_payment_hash = ?1, payout_claimed_at = ?2, \
+                    payout_claim_seq = ?2 WHERE id = ?3",
+        )
+        .bind(&hash)
+        .bind(stale)
+        .bind(id)
+        .execute(&shared.pool)
+        .await
+        .unwrap();
+
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let pool = shared.pool.clone();
+            let barrier = barrier.clone();
+            let hash = hash.clone();
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                super::reclaim_order_payout(&pool, id, &hash, stale)
+                    .await
+                    .unwrap()
+            }));
+        }
+        let mut results = Vec::new();
+        for handle in handles {
+            results.push(handle.await.unwrap());
+        }
+
+        let winners: Vec<i64> = results.iter().filter_map(|r| *r).collect();
+        assert_eq!(
+            winners.len(),
+            1,
+            "exactly one concurrent reclaimer must win, got {results:?}"
+        );
+        let stored: Option<i64> =
+            sqlx::query_scalar("SELECT payout_claim_seq FROM orders WHERE id = ?")
+                .bind(id)
+                .fetch_one(&shared.pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, Some(winners[0]), "the stored token is the winner's");
+        assert_eq!(
+            payout_hash_of(&shared.pool, id).await.as_deref(),
+            Some(hash.as_str()),
+            "the hash is untouched"
+        );
+    }
+
+    /// Heartbeat: a re-stamped `payout_claimed_at` invalidates the reclaim a
+    /// reconciler holding the old timestamp would issue. The stale snapshot
+    /// must lose, and the refreshed claim must survive.
+    #[tokio::test]
+    async fn test_heartbeat_blocks_reclaim_against_a_stale_timestamp() {
+        let pool = setup_orders_db().await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        let hash = "8".repeat(64);
+        insert_inflight_order(&pool, id, &hash, Some(1_000)).await;
+
+        // The dispatch task heartbeats: the claim moves forward.
+        let refreshed = super::touch_order_payout_claim(&pool, id, &hash, Some(1_000))
+            .await
+            .unwrap()
+            .expect("the owner must keep its claim");
+        assert!(refreshed > 1_000);
+
+        // A reconciler that read the row BEFORE the heartbeat still holds the
+        // old token and tries to take the claim over.
+        let lost = super::reclaim_order_payout(&pool, id, &hash, 1_000)
+            .await
+            .unwrap();
+        assert!(
+            lost.is_none(),
+            "a reclaim based on the pre-heartbeat timestamp must lose"
+        );
+        assert_eq!(
+            seq_of(&pool, id).await,
+            Some(refreshed),
+            "the refreshed claim is intact"
+        );
+        assert!(
+            claimed_at_of(&pool, id).await > Some(1_000),
+            "the wall-clock grace stamp was restamped too"
+        );
+    }
+
+    /// A reclaim cannot take a claim whose hash is another payout's.
+    #[tokio::test]
+    async fn test_reclaim_order_payout_refuses_a_foreign_hash() {
+        let pool = setup_orders_db().await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        insert_settled_order(&pool, id, "settled-hold-invoice").await;
+
+        let stored = "4".repeat(64);
+        let stale = 1_000_i64;
+        sqlx::query(
+            "UPDATE orders SET payout_payment_hash = ?1, payout_claimed_at = ?2, \
+                    payout_claim_seq = ?2 WHERE id = ?3",
+        )
+        .bind(&stored)
+        .bind(stale)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(
+            super::reclaim_order_payout(&pool, id, &"5".repeat(64), stale)
+                .await
+                .unwrap()
+                .is_none(),
+            "a reclaim for a different payment hash must be refused"
+        );
+    }
+
+    /// A reclaim cannot touch a claim whose timestamp is not the one
+    /// observed (another process already refreshed it).
+    #[tokio::test]
+    async fn test_reclaim_order_payout_refuses_unobserved_timestamp() {
+        let pool = setup_orders_db().await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        insert_settled_order(&pool, id, "settled-hold-invoice").await;
+
+        let hash = "6".repeat(64);
+        sqlx::query(
+            "UPDATE orders SET payout_payment_hash = ?1, payout_claimed_at = ?2, \
+                    payout_claim_seq = ?2 WHERE id = ?3",
+        )
+        .bind(&hash)
+        .bind(2_000_i64)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(
+            super::reclaim_order_payout(&pool, id, &hash, 1_000)
+                .await
+                .unwrap()
+                .is_none(),
+            "a reclaim against the wrong observed timestamp must lose"
         );
     }
 
@@ -4835,6 +5494,14 @@ mod tests {
         );
     }
 
+    async fn seq_of(pool: &SqlitePool, id: uuid::Uuid) -> Option<i64> {
+        sqlx::query_scalar::<_, Option<i64>>("SELECT payout_claim_seq FROM orders WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
     async fn claimed_at_of(pool: &SqlitePool, id: uuid::Uuid) -> Option<i64> {
         sqlx::query_scalar::<_, Option<i64>>("SELECT payout_claimed_at FROM orders WHERE id = ?")
             .bind(id)
@@ -4858,7 +5525,7 @@ mod tests {
             .unwrap()
             .expect("owner must keep its claim");
         assert!(refreshed > 1000, "token must be refreshed forward");
-        assert_eq!(claimed_at_of(&pool, id).await, Some(refreshed));
+        assert_eq!(seq_of(&pool, id).await, Some(refreshed));
         assert_eq!(
             payout_hash_of(&pool, id).await.as_deref(),
             Some(hash.as_str())
@@ -4916,7 +5583,7 @@ mod tests {
             Some(new_hash.as_str()),
             "the replacement claim must be untouched"
         );
-        assert_eq!(claimed_at_of(&pool, id).await, Some(new_token));
+        assert_eq!(seq_of(&pool, id).await, Some(new_token));
     }
 
     #[tokio::test]
@@ -4969,6 +5636,113 @@ mod tests {
         assert!(payout_hash_of(&pool, id).await.is_none());
     }
 
+    /// Check #7: a stale `do_payment` cannot continue once the claim was
+    /// taken over. `do_payment`'s only durable entry point is
+    /// `claim_order_payout` (the claim CAS); for a taken-over claim the
+    /// claim timestamp is set, so the CAS matches zero rows and the dispatch
+    /// is skipped. This mirrors what the stale process does after the
+    /// reconciliation worker's `reclaim_order_payout` won.
+    #[tokio::test]
+    async fn test_stale_do_payment_claim_cas_loses_after_reclaim() {
+        let pool = setup_orders_db().await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        let hash = "7c".repeat(32);
+        let stale = 1_000_i64;
+        insert_inflight_order(&pool, id, &hash, Some(stale)).await;
+
+        // Reconciliation takes the stale claim over.
+        let new_token = super::reclaim_order_payout(&pool, id, &hash, stale)
+            .await
+            .unwrap()
+            .expect("the stale claim is taken over");
+
+        // The stale process now runs its entry claim CAS again — exactly what
+        // `do_payment` does before dispatching. It must lose.
+        let stale_attempt = super::claim_order_payout(&pool, id, &hash).await.unwrap();
+        assert!(
+            stale_attempt.is_none(),
+            "the stale do_payment claim CAS must lose to the reclaimed claim"
+        );
+        assert_eq!(
+            seq_of(&pool, id).await,
+            Some(new_token),
+            "the reclaimed claim stays the owner's"
+        );
+        assert_eq!(
+            payout_hash_of(&pool, id).await.as_deref(),
+            Some(hash.as_str()),
+            "the hash is unchanged"
+        );
+    }
+
+    /// A stale process whose claim was taken over by another reconciliation
+    /// process must not be able to finish its payout bookkeeping: its
+    /// `touch`, `clear` and `fail` are all scoped to the old token and all
+    /// lose against the new owner's token.
+    #[tokio::test]
+    async fn test_stale_process_cannot_continue_after_claim_is_taken_over() {
+        let pool = setup_orders_db().await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        let hash = "9a".repeat(32);
+        let stale = 1_000_i64;
+        insert_inflight_order(&pool, id, &hash, Some(stale)).await;
+
+        // Process B wins the stale claim.
+        let new_token = super::reclaim_order_payout(&pool, id, &hash, stale)
+            .await
+            .unwrap()
+            .expect("the other process takes the stale claim over");
+        assert!(new_token > stale);
+
+        // Process A, still holding the old token, tries to carry on:
+        // 1. re-validate its claim before sending — loses;
+        assert!(
+            super::touch_order_payout_claim(&pool, id, &hash, Some(stale))
+                .await
+                .unwrap()
+                .is_none(),
+            "the stale process must not re-validate a claim it no longer owns"
+        );
+        // 2. release the marker on a terminal outcome — loses;
+        assert!(
+            !super::clear_order_payout(&pool, id, &hash, Some(stale))
+                .await
+                .unwrap(),
+            "the stale process must not clear a claim it no longer owns"
+        );
+        // 3. re-arm retry on a failed outcome — loses.
+        assert!(
+            !super::fail_order_payout(&pool, id, &hash, Some(stale))
+                .await
+                .unwrap(),
+            "the stale process must not re-arm a claim it no longer owns"
+        );
+
+        // The new owner's claim is fully intact: same hash, its token, still
+        // unsettled and not re-armed.
+        assert_eq!(
+            payout_hash_of(&pool, id).await.as_deref(),
+            Some(hash.as_str()),
+            "the new owner's marker is untouched"
+        );
+        assert_eq!(seq_of(&pool, id).await, Some(new_token));
+        let failed: i64 = sqlx::query_scalar("SELECT failed_payment FROM orders WHERE id = ?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(failed, 0, "the stale process must not re-arm retry");
+
+        // And the new owner can still do all three.
+        let refreshed = super::touch_order_payout_claim(&pool, id, &hash, Some(new_token))
+            .await
+            .unwrap()
+            .expect("the new owner keeps its claim");
+        assert!(super::clear_order_payout(&pool, id, &hash, Some(refreshed))
+            .await
+            .unwrap());
+    }
+
     async fn insert_inflight_order(
         pool: &SqlitePool,
         id: uuid::Uuid,
@@ -4977,7 +5751,8 @@ mod tests {
     ) {
         insert_settled_order(pool, id, "settled-hold-invoice").await;
         sqlx::query(
-            "UPDATE orders SET payout_payment_hash = ?1, payout_claimed_at = ?2 WHERE id = ?3",
+            "UPDATE orders SET payout_payment_hash = ?1, payout_claimed_at = ?2, \
+                    payout_claim_seq = ?2 WHERE id = ?3",
         )
         .bind(hash)
         .bind(claimed_at)
@@ -5030,6 +5805,43 @@ mod tests {
             "a NULL-timestamp payout must reconcile"
         );
         assert_eq!(ids.len(), 2);
+    }
+
+    /// Grace boundary, exactly: `find_inflight_payouts` selects
+    /// `payout_claimed_at <= claimed_before`, so a claim at the cutoff is
+    /// eligible while one a single second newer is not. Pinned for all three
+    /// positions: just before expiry, exactly on the boundary, after expiry.
+    #[tokio::test]
+    async fn test_find_inflight_payouts_grace_boundary_is_inclusive() {
+        let pool = setup_orders_db().await.unwrap();
+        let cutoff = 1_000_i64;
+        let before = uuid::Uuid::new_v4();
+        let on_boundary = uuid::Uuid::new_v4();
+        let after = uuid::Uuid::new_v4();
+        // cutoff + 1: one second left on the grace clock.
+        insert_inflight_order(&pool, before, &"1".repeat(64), Some(cutoff + 1)).await;
+        // cutoff: grace just elapsed.
+        insert_inflight_order(&pool, on_boundary, &"2".repeat(64), Some(cutoff)).await;
+        // cutoff - 1: past the grace window.
+        insert_inflight_order(&pool, after, &"3".repeat(64), Some(cutoff - 1)).await;
+
+        let ids: std::collections::HashSet<uuid::Uuid> =
+            super::find_inflight_payouts(&pool, cutoff)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(id, _, _)| id)
+                .collect();
+
+        assert!(
+            !ids.contains(&before),
+            "a claim one second before expiry must not reconcile"
+        );
+        assert!(
+            ids.contains(&on_boundary),
+            "a claim exactly on the boundary must reconcile"
+        );
+        assert!(ids.contains(&after), "a claim past expiry must reconcile");
     }
 
     // -- Tests for find_order_by_hash --

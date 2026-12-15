@@ -1635,6 +1635,7 @@ impl HoldInvoiceOrigin {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn show_hold_invoice(
     my_keys: &Keys,
     payment_request: Option<String>,
@@ -1643,6 +1644,7 @@ pub async fn show_hold_invoice(
     mut order: Order,
     request_id: Option<u64>,
     origin: HoldInvoiceOrigin,
+    ctx: Option<&crate::app::context::AppContext>,
 ) -> Result<(), MostroError> {
     let mut ln_client = lightning::LndConnector::new().await?;
     // Seller pays only the order amount and their Mostro fee
@@ -1745,7 +1747,7 @@ pub async fn show_hold_invoice(
     )
     .await;
 
-    let _ = invoice_subscribe(hash, request_id).await;
+    let _ = invoice_subscribe(hash, request_id, ctx.cloned()).await;
 
     Ok(())
 }
@@ -1866,7 +1868,11 @@ pub async fn show_cashu_escrow_request(
 }
 
 // Create function to reuse in case of resubscription
-pub async fn invoice_subscribe(hash: Vec<u8>, request_id: Option<u64>) -> Result<(), MostroError> {
+pub async fn invoice_subscribe(
+    hash: Vec<u8>,
+    request_id: Option<u64>,
+    ctx: Option<crate::app::context::AppContext>,
+) -> Result<(), MostroError> {
     let mut ln_client_invoices = lightning::LndConnector::new().await?;
     let (tx, mut rx) = channel(100);
 
@@ -1904,7 +1910,16 @@ pub async fn invoice_subscribe(hash: Vec<u8>, request_id: Option<u64>) -> Result
                     }
                 } else if msg.state == InvoiceState::Settled {
                     // If the payment was settled
-                    if let Err(e) = flow::hold_invoice_settlement(&hash, &pool).await {
+                    let keys = match get_keys() {
+                        Ok(k) => k,
+                        Err(e) => {
+                            info!("Failed to get keys: {e}");
+                            continue;
+                        }
+                    };
+                    if let Err(e) =
+                        flow::hold_invoice_settlement(&hash, &pool, ctx.as_ref(), keys).await
+                    {
                         info!("Invoice flow error {e}");
                     }
                 } else if msg.state == InvoiceState::Canceled {
@@ -4251,6 +4266,7 @@ mod tests {
             order,
             None,
             HoldInvoiceOrigin::Take,
+            None,
         )
         .await;
         assert!(res.is_err(), "no LND reachable in unit tests");
@@ -4259,7 +4275,7 @@ mod tests {
     #[tokio::test]
     async fn invoice_subscribe_fails_fast_without_lnd() {
         init_globals();
-        assert!(invoice_subscribe(vec![0u8; 32], None).await.is_err());
+        assert!(invoice_subscribe(vec![0u8; 32], None, None).await.is_err());
     }
 
     // ───────────────────────── messaging helpers ─────────────────────────

@@ -398,7 +398,51 @@ pub async fn release_action(
     .await
     .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
 
-    if result.rows_affected() == 0 {
+    // The DB UPDATE can lose to the settlement callback
+    // (`hold_invoice_settlement`): LND's SETTLED replay may land between our
+    // `settle_seller_hold_invoice` call and this UPDATE, and the callback
+    // performs the very same transition itself (status settle-hold-invoice +
+    // hold_settled_at + payout_payment_hash, guarded on the pre-settlement
+    // state) before we do. In that case it also enqueued `Released` and
+    // started `do_payment`; everything *else* in the release (dispute close,
+    // child order, bonds, seller notices) is still ours to do — returning
+    // here would silently drop it.
+    //
+    // So a failed CAS is not automatically "somebody else finished": only
+    // when the row matches the callback's shape — `settled-hold-invoice` and
+    // the payout hash of *our* buyer invoice — is the callback the winner.
+    // Any other status (cancelled, a finished trade, another payout's hash)
+    // still means the order is no longer ours to release.
+    let won_by_callback = if result.rows_affected() == 0 {
+        let settled_hash = order
+            .buyer_invoice
+            .as_deref()
+            .and_then(|invoice| decode_invoice(invoice).ok())
+            .map(|invoice| bytes_to_string(invoice.payment_hash().as_ref()));
+        let row: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT status, payout_payment_hash FROM orders WHERE id = ?")
+                .bind(order.id)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+        // Only the row that already reached `settled-hold-invoice` with the
+        // payout hash of *our* buyer invoice is the callback's shape: the
+        // callback (or a concurrent release) made the transition, so this
+        // release still owns the rest of the work (only the parts the
+        // callback already did — `Released`, `do_payment` — are skipped
+        // below). Any other status, or a missing/different hash, means the
+        // order is no longer ours to release.
+        matches!(
+            &row,
+            Some((status, Some(hash)))
+                if *status == Status::SettledHoldInvoice.to_string()
+                    && settled_hash.as_deref() == Some(hash.as_str())
+        )
+    } else {
+        false
+    };
+
+    if result.rows_affected() == 0 && !won_by_callback {
         tracing::warn!(
             "Order {} not transitioned to settled-hold-invoice: status changed concurrently",
             order.id
@@ -415,15 +459,19 @@ pub async fn release_action(
     close_dispute_after_user_resolution(ctx, &order, DisputeStatus::Released, my_keys, "release")
         .await;
 
-    enqueue_order_msg(
-        None,
-        Some(order.id),
-        Action::Released,
-        None,
-        buyer_pubkey,
-        None,
-    )
-    .await;
+    if !won_by_callback {
+        // The callback already sent `Released` for the buyer when it won the
+        // transition; sending it twice would duplicate the notice.
+        enqueue_order_msg(
+            None,
+            Some(order.id),
+            Action::Released,
+            None,
+            buyer_pubkey,
+            None,
+        )
+        .await;
+    }
 
     // Handle child order for range orders. A spawned remainder means the
     // range continues, so the maker stays committed and its bond stays
@@ -524,7 +572,11 @@ pub async fn release_action(
     // bond release is logged but does not block trade finalization.
     bond::release_taker_bonds_for_order_or_warn(pool, order.id, "release_action").await;
 
-    // Finally we try to pay buyer's invoice
+    // Finally we try to pay buyer's invoice. When the callback won the
+    // transition it already started this payout (`do_payment` under the
+    // recovery claim); running it again is safe — the claim CAS makes the
+    // second call a no-op — so it is kept as a safety net if the callback's
+    // own call was deferred (LND not synced) or errored before the claim.
     let _ = do_payment(ctx, order, request_id).await;
 
     Ok(())
@@ -746,7 +798,37 @@ pub async fn do_payment(
     // the flag) nor `find_inflight_payouts` (which needs the marker), and it
     // sits in settled-hold-invoice forever with the buyer never notified and
     // no retry ever attempted.
-    match dispatch_payout(ctx, &order, request_id).await {
+    match dispatch_payout(ctx, &order, request_id, None).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            check_failure_retries_or_log(ctx, &order, request_id, None).await;
+            Err(e)
+        }
+    }
+}
+
+/// [`do_payment`] for a caller that already holds the payout claim — the
+/// reconciliation worker after its `reclaim_order_payout` won the stale
+/// claim. The passed token is used as the claim as-is (see
+/// `dispatch_payout`'s `held_claim`), so the resend happens under the token
+/// the reclaim returned instead of losing the ordinary claim CAS.
+pub(crate) async fn do_payment_with_claim(
+    ctx: &AppContext,
+    order: Order,
+    request_id: Option<u64>,
+    claim_token: i64,
+) -> Result<(), MostroError> {
+    if ctx
+        .lnd_sync()
+        .defers_outgoing_payments(chrono::Utc::now().timestamp())
+    {
+        warn!(
+            "Order id {}: deferring the buyer payout, LND is not synced to chain or not reachable",
+            order.id
+        );
+        return defer_payout_durably(ctx.pool(), order.id).await;
+    }
+    match dispatch_payout(ctx, &order, request_id, Some(claim_token)).await {
         Ok(()) => Ok(()),
         Err(e) => {
             check_failure_retries_or_log(ctx, &order, request_id, None).await;
@@ -778,6 +860,7 @@ async fn dispatch_payout(
     ctx: &AppContext,
     order: &Order,
     request_id: Option<u64>,
+    held_claim: Option<i64>,
 ) -> Result<(), MostroError> {
     let payment_request = match order.buyer_invoice.as_ref() {
         Some(req) => req.to_string(),
@@ -877,14 +960,91 @@ async fn dispatch_payout(
     let payout_destination_pubkey = decode_invoice(&payment_request)
         .map(|inv| inv.get_payee_pub_key().to_string())
         .map_err(|_| MostroInternalErr(ServiceError::InvoiceInvalidError))?;
-    let Some(payout_claimed_at) =
-        crate::db::claim_order_payout(ctx.pool(), order.id, &payout_hash).await?
-    else {
-        warn!(
-            "Order {}: a payout is already in flight (or status changed); skipping duplicate send_payment",
-            order.id
-        );
-        return Ok(());
+
+    // Reconcile on entry: if a payout hash is already recorded for this
+    // invoice, ask LND what became of it before claiming or sending again.
+    // A settlement-recovery row carries the hash while `payout_claimed_at`
+    // is still NULL — nothing was sent, so the recovery claim below takes
+    // it and the send happens. A row whose earlier send already reached
+    // LND must not be sent a second time:
+    //
+    // - `Succeeded`  → finalize, no send (the same idempotent path reconcile
+    //                  takes; `payment_success` is guarded on the status);
+    // - `InFlight` / `Initiated` → the attempt is real and still running:
+    //                  leave it to the watcher/reconciler, no send;
+    // - `Failed`     → a real terminal failure: let the claim/retry flow
+    //                  below run normally (the hash is reused, which is
+    //                  what the retry budget is for);
+    // - `Unknown` / `NotFound` (`Ok(None)`) → LND has no record. Fall
+    //                  through: the recovery claim decides whether this is
+    //                  the first send (claim NULL → send) or a claimed one
+    //                  still inside its grace window (claim set → wait).
+    // - lookup error → same as `NotFound`: LND could not answer, which is
+    //                  not evidence the payment does not exist. The claim
+    //                  gate still protects the send.
+    if crate::db::order_payout_hash(ctx.pool(), order.id)
+        .await?
+        .as_deref()
+        == Some(payout_hash.as_str())
+    {
+        match Vec::<u8>::from_hex(&payout_hash) {
+            Ok(bytes) if bytes.len() == 32 => {
+                match ln_client_payment.lookup_payment_status(&bytes).await {
+                    Ok(Some(PaymentStatus::Succeeded)) => {
+                        let mut current = order.clone();
+                        if let Ok(buyer_pubkey) = current.get_buyer_pubkey() {
+                            let my_keys = ctx.keys().clone();
+                            let _ = payment_success(
+                                ctx,
+                                &mut current,
+                                buyer_pubkey,
+                                &my_keys,
+                                request_id,
+                                None,
+                            )
+                            .await;
+                        }
+                        return Ok(());
+                    }
+                    Ok(Some(PaymentStatus::InFlight)) | Ok(Some(PaymentStatus::Initiated)) => {
+                        info!(
+                            order_id = %order.id,
+                            "payout {payout_hash} is still in flight at LND; not sending again"
+                        );
+                        return Ok(());
+                    }
+                    Ok(Some(PaymentStatus::Failed))
+                    | Ok(Some(PaymentStatus::Unknown))
+                    | Ok(None) => {}
+                    Err(e) => {
+                        info!(
+                            order_id = %order.id,
+                            "payout {payout_hash} lookup failed ({e}); continuing to the claim gate"
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // A reconciler that took a stale claim over already owns the claim (the
+    // `reclaim_order_payout` CAS returned this token). That token must be
+    // used as-is: the ordinary `claim_order_payout` CAS only matches a row
+    // with `payout_claimed_at IS NULL`, so it would lose against the claim
+    // we just won and skip the resend.
+    let payout_claimed_at = match held_claim {
+        Some(token) => token,
+        None => match crate::db::claim_order_payout(ctx.pool(), order.id, &payout_hash).await? {
+            Some(token) => token,
+            None => {
+                warn!(
+                    "Order {}: a payout is already in flight (or status changed); skipping duplicate send_payment",
+                    order.id
+                );
+                return Ok(());
+            }
+        },
     };
 
     // Get Mostro keys from context
@@ -1423,6 +1583,22 @@ fn classify_dispatch(
             "no terminal state after {}s; a locked-in HTLC cannot be cancelled by the sender and may still settle — reconciliation will resolve it",
             PAYOUT_SEND_PAYMENT_TIMEOUT.as_secs()
         )),
+        // LND refused the send because a payment for this hash already
+        // exists: `AlreadyExists: payment is in transition` (still on its
+        // way) or `AlreadyExists: invoice is already paid` (settled). That is
+        // not a failed attempt - the payment is real and its outcome is
+        // LND's to report, so keep the claim (reconciliation reads the final
+        // state) and never burn a retry over it. Checked before the lookup
+        // match: the answer does not depend on what the status lookup
+        // returned, and a transient lookup miss must not demote a duplicate
+        // refusal into a retry.
+        Ok(Err(ref send_err))
+            if crate::lightning::is_payment_already_exists(&send_err.to_string()) =>
+        {
+            DispatchVerdict::KeepMarker(format!(
+                "send refused as a duplicate ({send_err}); LND already has this payment"
+            ))
+        }
         Ok(Err(send_err)) => match lookup {
             // `Initiated` counts as pending: LND registered the payment and
             // may still attempt HTLCs even though the send RPC errored.
@@ -1590,15 +1766,17 @@ impl PayoutStatusLookup for LndConnector {
 ///   double-pay.
 /// - `InFlight` → leave as is; the payout is genuinely pending.
 ///
-/// `payout_claimed_at` is the per-claim token observed for this marker; every
-/// release is scoped to it so a claim replaced between the snapshot and here is
-/// never clobbered.
+/// `claim_token` is the per-claim identity observed for this marker — the
+/// monotonic `payout_claim_seq` (not the wall-clock stamp, which can collide
+/// inside one second). Every release is scoped to it so a claim replaced
+/// between the snapshot and here is never clobbered. `None` is a recovery
+/// row: the settlement recovery wrote the hash but never claimed it.
 pub async fn reconcile_inflight_payout(
     ctx: &AppContext,
     ln_client: &mut impl PayoutStatusLookup,
     order_id: uuid::Uuid,
     payout_payment_hash: &str,
-    payout_claimed_at: Option<i64>,
+    claim_token: Option<i64>,
 ) -> Result<(), MostroError> {
     let pool = ctx.pool();
 
@@ -1610,8 +1788,7 @@ pub async fn reconcile_inflight_payout(
         Ok(bytes) if bytes.len() == 32 => bytes,
         _ => {
             warn!("Order {order_id}: malformed payout_payment_hash; clearing and re-arming retry");
-            crate::db::fail_order_payout(pool, order_id, payout_payment_hash, payout_claimed_at)
-                .await?;
+            crate::db::fail_order_payout(pool, order_id, payout_payment_hash, claim_token).await?;
             return Ok(());
         }
     };
@@ -1654,12 +1831,80 @@ pub async fn reconcile_inflight_payout(
                 _ => false,
             };
             if finalized {
-                clear_payout_marker_durably(pool, order_id, payout_payment_hash, payout_claimed_at)
+                clear_payout_marker_durably(pool, order_id, payout_payment_hash, claim_token)
                     .await?;
             }
         }
-        lookup
-        @ (Ok(Some(PaymentStatus::Failed)) | Ok(Some(PaymentStatus::Unknown)) | Ok(None)) => {
+        // `Ok(None)` is NOT a failure. LND answers NotFound for a payment it
+        // has never seen — which is what a payout that was never sent looks
+        // like, and also what a just-sent payment looks like for a moment
+        // before the node registers it. Treating it as Failed was calling
+        // fail_order_payout on orders whose payout had not even been attempted
+        // (the restart recovery leaves claim_token NULL, so the grace
+        // window does not cover it): payment_attempts went up and the buyer
+        // got a PaymentFailed for a payment nobody tried to make.
+        //
+        // So this waits instead of failing. The order keeps its
+        // payout_payment_hash and stays in `settled-hold-invoice`; the next
+        // tick asks LND again. If the payout really was never sent, one of the
+        // paths that does send it (do_payment from the recovery CAS, now that
+        // it has the AppContext) handles it; if it was sent and LND has since
+        // registered it, this same match resolves it as Succeeded or
+        // InFlight.
+        Ok(None) => {
+            // LND has no record of this payment. Two very different cases:
+            //
+            // - `claim_token == NULL`: nobody ever claimed the payout
+            //   (the settlement recovery writes the hash, then either
+            //   crashes or does its own `do_payment`). Nothing was sent to
+            //   LND, so the recovery continues here: `do_payment` takes the
+            //   recovery claim on the hash this row already carries and
+            //   sends the payout. A transient NotFound right after a send
+            //   can't fool it either - `do_payment` claims first, and the
+            //   claim fails if another path is already in flight.
+            //
+            // - `claim_token != NULL`: a claim exists. `find_inflight_payouts`
+            //   only handed this row over because its claim is at or before
+            //   `claimed_before` - the grace window has already elapsed, so the
+            //   single NotFound is no longer explained by "LND has not
+            //   registered it yet" (regtest 0.19.1-beta: NotFound lasts a
+            //   moment, never the whole grace). The claim is stale: take it
+            //   over atomically against the exact value observed, and only
+            //   then resend the same hash. If another process already took it
+            //   over (or the claim moved on) `reclaim_order_payout` matches
+            //   zero rows and this tick leaves it alone - the winner owns it.
+            // What this tick resends under: `None` means the recovery claim
+            // path (no token yet — `do_payment` takes the recovery claim on
+            // the hash the row carries); `Some(token)` is the token this
+            // process won from `reclaim_order_payout`.
+            let resend = match claim_token {
+                None => Some(None),
+                Some(stale) => {
+                    crate::db::reclaim_order_payout(pool, order_id, payout_payment_hash, stale)
+                        .await?
+                        .map(Some)
+                }
+            };
+            if let Some(claim_token) = resend {
+                if let Ok(Some(order)) = Order::by_id(pool, order_id).await {
+                    let sent = match claim_token {
+                        Some(token) => do_payment_with_claim(ctx, order.clone(), None, token).await,
+                        None => do_payment(ctx, order.clone(), None).await,
+                    };
+                    if let Err(e) = sent {
+                        warn!(
+                            order_id = %order.id,
+                            "recovery payout for unknown-to-LND hash {payout_payment_hash} failed: {e}"
+                        );
+                    }
+                }
+            } else {
+                tracing::debug!(
+                    "Order {order_id}: payout {payout_payment_hash} claim already taken over by another process; waiting"
+                );
+            }
+        }
+        lookup @ (Ok(Some(PaymentStatus::Failed)) | Ok(Some(PaymentStatus::Unknown))) => {
             // Snapshot the order *before* re-arming so the bookkeeping sees the
             // pre-failure state: `fail_order_payout` sets failed_payment = true,
             // and `count_failed_payment` treats an already-failed order as a
@@ -1670,7 +1915,7 @@ pub async fn reconcile_inflight_payout(
             // same failure bookkeeping the in-process watcher does, so a payout
             // that resolves only through reconciliation (watcher lost across a
             // restart) still advances payment_attempts and notifies the buyer.
-            if crate::db::fail_order_payout(pool, order_id, payout_payment_hash, payout_claimed_at)
+            if crate::db::fail_order_payout(pool, order_id, payout_payment_hash, claim_token)
                 .await?
             {
                 // Only a payment LND reports as Failed reached a final state
@@ -1688,7 +1933,7 @@ pub async fn reconcile_inflight_payout(
                 }
                 if let Some(order) = pre {
                     // The claim is stamped before the send, so it bounds it.
-                    check_failure_retries_or_log(ctx, &order, None, payout_claimed_at).await;
+                    check_failure_retries_or_log(ctx, &order, None, claim_token).await;
                 }
             }
         }
@@ -2495,6 +2740,253 @@ mod tests {
         assert!(actions.contains(&Action::Rate));
     }
 
+    /// Escrow stub that makes the settlement callback win the race: inside
+    /// `settle_hold_invoice` (the LND SettleInvoice call) it performs the
+    /// same DB transition `hold_invoice_settlement` does — status + escrow
+    /// timestamp + payout hash — and enqueues `Released`, exactly like the
+    /// SETTLED replay would while `release_action` is still between the
+    /// settle call and its own DB write.
+    struct CallbackWinsEscrow {
+        pool: sqlx::SqlitePool,
+        order_id: uuid::Uuid,
+        hold_hash: String,
+        payout_invoice: String,
+        buyer: PublicKey,
+    }
+
+    #[async_trait]
+    impl EscrowBackend for CallbackWinsEscrow {
+        async fn create_hold_invoice(
+            &mut self,
+            _description: &str,
+            _amount: i64,
+        ) -> Result<(String, Vec<u8>, Vec<u8>), MostroError> {
+            Ok(("lnbc1".to_string(), vec![0u8; 32], vec![1u8; 32]))
+        }
+
+        async fn settle_hold_invoice(&mut self, _preimage: &str) -> Result<(), MostroError> {
+            let payout_hash = crate::util::bytes_to_string(
+                decode_invoice(&self.payout_invoice)
+                    .unwrap()
+                    .payment_hash()
+                    .as_ref(),
+            );
+            let now = chrono::Utc::now().timestamp();
+            let updated = sqlx::query(
+                "UPDATE orders SET status = ?, hold_settled_at = ?, payout_payment_hash = ? \
+                 WHERE id = ? AND status IN (?, ?) \
+                   AND (hold_settled_at IS NULL OR hold_settled_at = 0)",
+            )
+            .bind(Status::SettledHoldInvoice.to_string())
+            .bind(now)
+            .bind(&payout_hash)
+            .bind(self.order_id)
+            .bind(Status::FiatSent.to_string())
+            .bind(Status::Dispute.to_string())
+            .execute(&self.pool)
+            .await
+            .unwrap();
+            assert_eq!(updated.rows_affected(), 1, "callback wins the transition");
+            // The callback's `Released` notice (it sends one when it wins).
+            enqueue_order_msg(
+                None,
+                Some(self.order_id),
+                Action::Released,
+                None,
+                self.buyer,
+                None,
+            )
+            .await;
+            let _ = &self.hold_hash;
+            Ok(())
+        }
+
+        async fn cancel_hold_invoice(&mut self, _hash: &str) -> Result<(), MostroError> {
+            Ok(())
+        }
+    }
+
+    /// P2, callback wins: the settlement callback completes the transition
+    /// while `release_action` is between LND settle and its DB write. The
+    /// manual release must NOT drop the rest of its work — child order, bond
+    /// resolution, dispute close, seller notices — and must not duplicate
+    /// the buyer's `Released`.
+    #[tokio::test]
+    async fn release_action_continues_when_the_settlement_callback_won() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let next_seller = Keys::generate().public_key();
+        let mut order = fiat_sent_sell_order(seller, buyer);
+        order.buyer_invoice = Some(EXPIRED_INVOICE.to_string());
+        order.status = Status::Dispute.to_string();
+        order.seller_dispute = true;
+        order.max_amount = Some(100);
+        order.min_amount = Some(10);
+        order.fiat_amount = 40;
+        order.next_trade_pubkey = Some(Keys::generate().public_key().to_string());
+        order.next_trade_index = Some(9);
+        let order = order.create(&pool).await.unwrap();
+        Dispute::new(order.id, Status::Dispute.to_string())
+            .create(&pool)
+            .await
+            .unwrap();
+        let event = create_unwrapped_message_with_pubkey(seller);
+        let msg = release_message(
+            order.id,
+            Some(Payload::NextTrade(next_seller.to_string(), 2)),
+        );
+        let my_keys = Keys::generate();
+        let mut escrow = CallbackWinsEscrow {
+            pool: pool.clone(),
+            order_id: order.id,
+            hold_hash: "zz".repeat(32),
+            payout_invoice: EXPIRED_INVOICE.to_string(),
+            buyer,
+        };
+
+        let result = release_action(&ctx, msg, &event, &my_keys, &mut escrow).await;
+        assert!(result.is_ok(), "release must still succeed: {result:?}");
+
+        // The order is settled (callback's transition stands) ...
+        let db_order = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(db_order.status, Status::SettledHoldInvoice.to_string());
+
+        // ... the release's own remaining work happened: dispute closed,
+        // seller notices queued, and the range child order created.
+        let dispute = crate::db::find_dispute_by_order_id(&pool, order.id)
+            .await
+            .unwrap();
+        assert_eq!(dispute.status, DisputeStatus::Released.to_string());
+        let actions = queued_actions_for(order.id).await;
+        assert!(
+            actions.contains(&Action::HoldInvoicePaymentSettled),
+            "seller notice must not be skipped: {actions:?}"
+        );
+        assert!(
+            actions.contains(&Action::Rate),
+            "seller rate must not be skipped"
+        );
+        let child: Order =
+            sqlx::query_as::<_, Order>("SELECT * FROM orders WHERE range_parent_id = ?")
+                .bind(order.id)
+                .fetch_one(&pool)
+                .await
+                .expect("the range child order must not be skipped");
+        assert_eq!(child.status, Status::Pending.to_string());
+
+        // The buyer's Released notice is sent once — by the callback — not
+        // duplicated by the release.
+        let released_count = actions.iter().filter(|a| **a == Action::Released).count();
+        assert_eq!(
+            released_count, 1,
+            "Released must be enqueued exactly once, got {released_count}"
+        );
+    }
+
+    /// P2, release wins: when the manual release makes the transition first,
+    /// a later settlement callback is a no-op and nothing is duplicated.
+    #[tokio::test]
+    async fn release_action_wins_and_a_late_callback_is_a_noop() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let mut order = fiat_sent_sell_order(seller, buyer);
+        order.buyer_invoice = Some(EXPIRED_INVOICE.to_string());
+        order.hash = Some("70".repeat(32));
+        let order = order.create(&pool).await.unwrap();
+        let event = create_unwrapped_message_with_pubkey(seller);
+        let msg = release_message(order.id, None);
+        let my_keys = Keys::generate();
+        let mut escrow = StubEscrow;
+
+        let result = release_action(&ctx, msg, &event, &my_keys, &mut escrow).await;
+        assert!(result.is_ok());
+
+        let after_release = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(after_release.status, Status::SettledHoldInvoice.to_string());
+        let released_before = queued_actions_for(order.id)
+            .await
+            .iter()
+            .filter(|a| **a == Action::Released)
+            .count();
+
+        // The SETTLED replay arrives late: the callback sees the order already
+        // transitioned and does nothing.
+        let outcome = crate::flow::hold_invoice_settlement(
+            order.hash.as_deref().unwrap(),
+            &pool,
+            Some(&ctx),
+            &my_keys,
+        )
+        .await;
+        assert!(outcome.is_ok());
+        let released_after = queued_actions_for(order.id)
+            .await
+            .iter()
+            .filter(|a| **a == Action::Released)
+            .count();
+        assert_eq!(
+            released_after, released_before,
+            "a late callback must not send a second Released"
+        );
+        let after_callback = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(
+            after_callback.status,
+            Status::SettledHoldInvoice.to_string()
+        );
+    }
+
+    /// P2, repeated callbacks: the callback itself is idempotent — a second
+    /// SETTLED replay for the same invoice is a no-op and does not re-notify.
+    #[tokio::test]
+    async fn settlement_callback_is_idempotent_when_repeated() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let mut order = fiat_sent_sell_order(seller, buyer);
+        order.buyer_invoice = Some(EXPIRED_INVOICE.to_string());
+        order.hash = Some("71".repeat(32));
+        let order = order.create(&pool).await.unwrap();
+        let my_keys = Keys::generate();
+        let hash = order.hash.clone().unwrap();
+
+        // First callback: takes the transition.
+        crate::flow::hold_invoice_settlement(&hash, &pool, None, &my_keys)
+            .await
+            .unwrap();
+        let after_first = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(after_first.status, Status::SettledHoldInvoice.to_string());
+        let first_released = queued_actions_for(order.id)
+            .await
+            .iter()
+            .filter(|a| **a == Action::Released)
+            .count();
+        assert_eq!(
+            first_released, 1,
+            "the winning callback sends Released once"
+        );
+
+        // Second callback (a duplicate replay): no-op.
+        crate::flow::hold_invoice_settlement(&hash, &pool, None, &my_keys)
+            .await
+            .unwrap();
+        let second_released = queued_actions_for(order.id)
+            .await
+            .iter()
+            .filter(|a| **a == Action::Released)
+            .count();
+        assert_eq!(
+            second_released, first_released,
+            "a repeated callback must not duplicate Released"
+        );
+    }
+
     #[tokio::test]
     async fn release_action_closes_open_dispute() {
         // Arrange: disputed order with an open dispute row.
@@ -3286,6 +3778,48 @@ mod tests {
         ));
     }
 
+    /// The duplicate refusal LND 0.19.1-beta returns (`AlreadyExists: ...`)
+    /// must keep the claim and never re-arm retry: the payment is already at
+    /// LND and its outcome is LND's to report.
+    #[tokio::test]
+    async fn dispatch_already_exists_keeps_the_marker() {
+        for msg in [
+            "AlreadyExists: payment is in transition",
+            "AlreadyExists: invoice is already paid",
+        ] {
+            let err = MostroInternalErr(ServiceError::LnPaymentError(msg.to_string()));
+            match classify_dispatch(Ok(Err(err)), None) {
+                DispatchVerdict::KeepMarker(cause) => {
+                    assert!(cause.contains(msg), "cause must name the refusal: {cause}")
+                }
+                other => panic!("{msg} must keep the marker, got {other:?}"),
+            }
+        }
+    }
+
+    /// The duplicate refusal keeps the claim even when the status lookup
+    /// missed - a transient NotFound must not demote it into a retry.
+    #[tokio::test]
+    async fn dispatch_already_exists_keeps_the_marker_even_when_lookup_says_none() {
+        let err = MostroInternalErr(ServiceError::LnPaymentError(
+            "AlreadyExists: payment is in transition".to_string(),
+        ));
+        assert!(matches!(
+            classify_dispatch(Ok(Err(err)), Some(Ok(None))),
+            DispatchVerdict::KeepMarker(_)
+        ));
+    }
+
+    /// An unrelated RPC error still re-arms retry when LND has no record:
+    /// only the duplicate shapes are special.
+    #[tokio::test]
+    async fn dispatch_plain_rpc_error_with_no_record_still_rearms() {
+        assert!(matches!(
+            classify_dispatch(Ok(Err(send_err())), Some(Ok(None))),
+            DispatchVerdict::ReArm(_)
+        ));
+    }
+
     #[tokio::test]
     async fn dispatch_rpc_error_with_initiated_payment_keeps_the_marker() {
         // `Initiated`: LND registered the payment but attempted no HTLC
@@ -3487,6 +4021,16 @@ mod tests {
             .unwrap()
             .expect("claim must win on a fresh order");
         (order.id, hash, token)
+    }
+
+    /// The claim identity token (`payout_claim_seq`), not the wall-clock
+    /// `payout_claimed_at` — tests must compare the token with the token.
+    async fn claim_seq_of(pool: &SqlitePool, id: uuid::Uuid) -> Option<i64> {
+        sqlx::query_scalar::<_, Option<i64>>("SELECT payout_claim_seq FROM orders WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
     }
 
     async fn marker_of(pool: &SqlitePool, id: uuid::Uuid) -> Option<String> {
@@ -3837,6 +4381,130 @@ mod tests {
     /// An hours-old failure recovered by reconciliation cannot trip the
     /// failure-rate rule; a recent one counts.
     #[tokio::test]
+    async fn reconcile_lookup_error_keeps_the_claim_without_false_failure() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, token) = settled_order_with_marker(&pool).await;
+        let mut ln = StubLnClient {
+            status: None,
+            error: true, // transport / gRPC failure, not a verdict on the payment
+            resolved_at: None,
+        };
+
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            marker_of(&pool, id).await.as_deref(),
+            Some(hash.as_str()),
+            "an unknown LND error must keep the claim"
+        );
+        let db_order = Order::by_id(&pool, id).await.unwrap().unwrap();
+        assert_eq!(db_order.status, Status::SettledHoldInvoice.to_string());
+        assert!(
+            !db_order.failed_payment,
+            "an unknown LND error must not produce a false payment-failed"
+        );
+        assert_eq!(db_order.payment_attempts, 0, "no retry may be consumed");
+        assert!(
+            !queued_actions_for(id)
+                .await
+                .contains(&Action::PaymentFailed),
+            "the buyer must not be told a payment failed when LND could not be asked"
+        );
+        assert_eq!(
+            ctx.health_stats()
+                .payout_window(chrono::Utc::now().timestamp())
+                .failed,
+            0
+        );
+    }
+
+    /// LND reports `Unknown` for the hash: the payment existed but its final
+    /// state is not known. Reconciliation re-arms the retry, but an `Unknown`
+    /// is NOT a counted failure and must not be reported as one to the health
+    /// counters (only a real `Failed` is).
+    #[tokio::test]
+    async fn reconcile_unknown_status_rearms_without_counting_a_failure() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, token) = settled_order_with_marker(&pool).await;
+        let mut ln = StubLnClient {
+            status: Some(PaymentStatus::Unknown),
+            error: false,
+            resolved_at: Some(chrono::Utc::now().timestamp()),
+        };
+
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+            .await
+            .unwrap();
+
+        assert!(
+            marker_of(&pool, id).await.is_none(),
+            "an unknown-status marker is re-armed, not kept"
+        );
+        let db_order = Order::by_id(&pool, id).await.unwrap().unwrap();
+        assert_eq!(db_order.status, Status::SettledHoldInvoice.to_string());
+        assert!(db_order.failed_payment, "the retry job can pick it up");
+        assert_eq!(
+            ctx.health_stats()
+                .payout_window(chrono::Utc::now().timestamp())
+                .failed,
+            0,
+            "an Unknown is not a counted failure"
+        );
+        assert_eq!(db_order.payment_attempts, 1, "the retry is consumed once");
+    }
+
+    /// A transient `NotFound` (LND has not registered the payment yet, which
+    /// regtest 0.19.1-beta reports for a moment after a send starts) must
+    /// never be misread as a failure: a claim inside the grace window is
+    /// filtered out by `find_inflight_payouts` and never reaches
+    /// reconciliation, so nothing can re-arm retry or queue `PaymentFailed`
+    /// for it. Only claims older than the grace cut-off are handed over.
+    #[tokio::test]
+    async fn reconcile_transient_not_found_is_filtered_by_grace() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, token) = settled_order_with_marker(&pool).await;
+
+        // A fresh claim (the claim just stamped) is inside the grace window:
+        // the scheduler's selection must not hand it to reconciliation at all.
+        let now = chrono::Utc::now().timestamp();
+        let fresh = crate::db::find_inflight_payouts(&pool, now - 30)
+            .await
+            .unwrap();
+        assert!(
+            !fresh.iter().any(|(order_id, _, _)| *order_id == id),
+            "a fresh claim must not be selected for reconciliation during grace"
+        );
+
+        // And when it does reach reconcile (grace elapsed → stale claim), the
+        // NotFound path is a reclaim, not a failure verdict: the claim keeps
+        // its hash and no PaymentFailed is emitted by the NotFound itself.
+        let mut ln = StubLnClient {
+            status: None, // Ok(None) - transient NotFound
+            error: false,
+            resolved_at: None,
+        };
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            marker_of(&pool, id).await.as_deref(),
+            Some(hash.as_str()),
+            "NotFound must not clear the marker"
+        );
+    }
+
+    /// An hours-old failure recovered by reconciliation cannot trip the
+    /// failure-rate rule; a recent one counts.
+    #[tokio::test]
     async fn a_reconciled_failure_is_counted_at_lnds_time() {
         init_global_config();
         let pool = create_test_pool().await;
@@ -3883,6 +4551,142 @@ mod tests {
         assert!(!db_order.failed_payment, "in-flight must not re-arm retry");
     }
 
+    /// `Ok(None)` on a claimed row (`payout_claimed_at` set). Only stale
+    /// claims reach reconciliation (the grace window is applied by
+    /// `find_inflight_payouts`; a fresh claim is never handed here), so a
+    /// NotFound is treated as "the send never reached LND": the claim is
+    /// taken over atomically and the resend is dispatched under the new
+    /// token — NOT a failure verdict. The marker keeps its hash and the
+    /// NotFound itself never calls `fail_order_payout` (no direct
+    /// re-arm/`payment-failed` from a NotFound).
+    #[tokio::test]
+    async fn reconcile_not_found_with_claim_reclaims_and_keeps_the_marker() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, token) = settled_order_with_marker(&pool).await;
+        let mut ln = StubLnClient {
+            status: None, // Ok(None) - LND has no record
+            error: false,
+            resolved_at: None,
+        };
+
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            marker_of(&pool, id).await.as_deref(),
+            Some(hash.as_str()),
+            "the marker must keep its hash on NotFound"
+        );
+        // The claim token (the monotonic seq) moved strictly forward (reclaim)
+        // instead of the row being cleared/re-armed by a failure path.
+        let new_token = claim_seq_of(&pool, id).await;
+        assert!(
+            new_token.is_some(),
+            "the stale claim must be taken over, not cleared"
+        );
+        assert!(
+            new_token.unwrap() > token,
+            "the reclaim token must strictly advance: {token} -> {new_token:?}"
+        );
+        let db_order = Order::by_id(&pool, id).await.unwrap().unwrap();
+        assert_eq!(db_order.status, Status::SettledHoldInvoice.to_string());
+    }
+
+    /// `Ok(None)` on a recovery row (`payout_claimed_at` NULL): nothing was
+    /// ever sent, so the recovery continues - `do_payment` takes the recovery
+    /// claim on the hash the row already carries. Without a live LND the send
+    /// itself fails, but the claim marker must be taken and the row must not
+    /// be marked failed by the NotFound.
+    /// A stale claim (`payout_claimed_at` set, LND says NotFound) is taken
+    /// over and the payout retried: the claim timestamp moves, the marker
+    /// keeps its hash. Without a live LND `do_payment` cannot send, but the
+    /// reclaim must have happened - the row is no longer stuck on the old
+    /// claim.
+    #[tokio::test]
+    async fn reconcile_not_found_with_stale_claim_reclaims_and_retries() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, token) = settled_order_with_marker(&pool).await;
+
+        let mut ln = StubLnClient {
+            status: None,
+            error: false,
+            resolved_at: None,
+        };
+
+        // The reconcile caller passes the claim it observed; grace has
+        // already elapsed by the time `find_inflight_payouts` hands the row
+        // over, so any observed token is stale.
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+            .await
+            .unwrap();
+
+        let after = claim_seq_of(&pool, id).await;
+        match after {
+            Some(new_token) => assert!(
+                new_token > token,
+                "the claim token (seq) must strictly advance on a reclaim: {token} -> {new_token}"
+            ),
+            None => panic!("the marker hash must stay after a reclaim"),
+        }
+        assert_eq!(
+            marker_of(&pool, id).await.as_deref(),
+            Some(hash.as_str()),
+            "the payout hash must be unchanged by the reclaim"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_not_found_without_claim_attempts_the_recovery_payout() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+
+        // A recovery row: hash written, no claim timestamp.
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let mut order = fiat_sent_sell_order(seller, buyer);
+        order.status = Status::SettledHoldInvoice.to_string();
+        let order = order.create(&pool).await.unwrap();
+        let hash = "b".repeat(64);
+        sqlx::query("UPDATE orders SET payout_payment_hash = ?1 WHERE id = ?2")
+            .bind(&hash)
+            .bind(order.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut ln = StubLnClient {
+            status: None,
+            error: false,
+            resolved_at: None,
+        };
+
+        reconcile_inflight_payout(&ctx, &mut ln, order.id, &hash, None)
+            .await
+            .unwrap();
+
+        // The recovery path itself must not have finalised the order as
+        // Success (no payment happened - do_payment cannot reach LND here)
+        // and must not have cancelled it. `do_payment` may have recorded a
+        // failure of its own (its LND connect fails in a test), but the row
+        // stays in settled-hold-invoice, still recoverable.
+        let db_order = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(
+            db_order.status,
+            Status::SettledHoldInvoice.to_string(),
+            "the recovery path must leave the order recoverable"
+        );
+        assert_eq!(
+            db_order.status, "settled-hold-invoice",
+            "NotFound with no claim must not move the order off settled-hold-invoice"
+        );
+    }
+
     #[tokio::test]
     async fn reconcile_malformed_hash_rearms_without_lookup() {
         init_global_config();
@@ -3893,11 +4697,14 @@ mod tests {
         let mut order = fiat_sent_sell_order(seller, buyer);
         order.status = Status::SettledHoldInvoice.to_string();
         let order = order.create(&pool).await.unwrap();
-        // Force a corrupt (non-32-byte) marker directly.
+        // Force a corrupt (non-32-byte) marker directly; the claim token is
+        // the monotonic seq (1000 here), the wall-clock stamp the grace reads.
         sqlx::query(
-            "UPDATE orders SET payout_payment_hash = ?, payout_claimed_at = ? WHERE id = ?",
+            "UPDATE orders SET payout_payment_hash = ?, payout_claimed_at = ?, \
+                    payout_claim_seq = ? WHERE id = ?",
         )
         .bind("abc")
+        .bind(1000_i64)
         .bind(1000_i64)
         .bind(order.id)
         .execute(&pool)

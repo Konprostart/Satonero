@@ -365,6 +365,27 @@ fn is_cltv_limit_rejection(message: &str) -> bool {
     message.to_lowercase().contains("cltv")
 }
 
+/// LND refused a `SendPaymentV2` because a payment for the same hash is
+/// already known to it.
+///
+/// Regtest on LND 0.19.1-beta proved both shapes:
+///
+/// - `AlreadyExists: payment is in transition` — the first attempt is still
+///   on its way (Initiated / InFlight);
+/// - `AlreadyExists: invoice is already paid` — the first attempt settled.
+///
+/// Either way the payment exists and no second one was started: the caller
+/// must NOT count this as a failed attempt, and must ask LND again what the
+/// existing payment is doing. Anything else is not this case — the match is
+/// on LND's exact wording so an unrelated `AlreadyExists` (a channel, a
+/// literal, ...) is never misread as a duplicate payout.
+pub fn is_payment_already_exists(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    lower.contains("alreadyexists")
+        && (lower.ends_with("payment is in transition")
+            || lower.ends_with("invoice is already paid"))
+}
+
 /// Routing-fee cap (in sats) handed to LND as `fee_limit_sat` for a
 /// payment of `amount` sats.
 ///
@@ -1129,9 +1150,10 @@ pub fn payment_resolved_at(payment: &Payment) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_hash32, is_cltv_limit_rejection, payment_cltv_limit_blocks, payout_gate_reason,
-        reserve_in, routing_fee_cap_sats, InflightPayments, PayoutCaps, PayoutGateReason,
-        PayoutReservations, MIN_ROUTE_CLTV_HEADROOM,
+        decode_hash32, is_cltv_limit_rejection, is_payment_already_exists,
+        payment_cltv_limit_blocks, payout_gate_reason, reserve_in, routing_fee_cap_sats,
+        InflightPayments, PayoutCaps, PayoutGateReason, PayoutReservations,
+        MIN_ROUTE_CLTV_HEADROOM,
     };
     use crate::config::settings::Settings;
     use crate::config::MOSTRO_CONFIG;
@@ -1466,6 +1488,36 @@ mod tests {
         assert!(!is_cltv_limit_rejection("no route to destination"));
         assert!(!is_cltv_limit_rejection("insufficient local balance"));
         assert!(!is_cltv_limit_rejection(""));
+    }
+
+    /// The duplicate refusal LND 0.19.1-beta returns (regtest): both the
+    /// in-transition and the already-paid shapes, and only those. Anything
+    /// else - an unrelated AlreadyExists, a route failure, a timeout - must
+    /// stay a plain error so it is not mistaken for a duplicate payout.
+    #[test]
+    fn already_exists_is_recognised_for_both_duplicate_shapes() {
+        assert!(is_payment_already_exists(
+            "AlreadyExists: payment is in transition"
+        ));
+        assert!(is_payment_already_exists(
+            "AlreadyExists: invoice is already paid"
+        ));
+        // Case differences LND occasionally introduces.
+        assert!(is_payment_already_exists(
+            "rpc error: code = AlreadyExists desc = payment is in transition"
+        ));
+
+        assert!(!is_payment_already_exists("no route to destination"));
+        assert!(!is_payment_already_exists("insufficient local balance"));
+        assert!(!is_payment_already_exists(""));
+        // AlreadyExists alone is not enough: another RPC's conflict must not
+        // be read as a duplicate payout.
+        assert!(!is_payment_already_exists(
+            "AlreadyExists: channel already exists"
+        ));
+        assert!(!is_payment_already_exists(
+            "AlreadyExists: payment is in transition (something else)"
+        ));
     }
 
     #[test]

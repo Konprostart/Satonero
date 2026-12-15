@@ -350,38 +350,6 @@ async fn main() -> Result<()> {
         }
     }
 
-    // A failure here means no in-flight hold invoice is resubscribed for the
-    // whole run, which is indistinguishable from "there were none" unless it is
-    // said out loud — the same silent-failure shape this path already had.
-    match find_held_invoices(get_db_pool().as_ref()).await {
-        Err(e) => tracing::error!(
-            "Could not load held invoices to resubscribe; in-flight trades will \
-             not be observed until the next restart: {e}"
-        ),
-        Ok(held_invoices) => {
-            for invoice in held_invoices.iter() {
-                if let Some(hash) = &invoice.hash {
-                    // `orders.hash` is hex text; LND's SubscribeSingleInvoiceRequest
-                    // wants the 32 raw bytes. Passing the 64 ASCII characters makes
-                    // every resubscribe fail, which is silent here because the error
-                    // is only logged — and a missed subscription looks exactly like
-                    // a seller who never paid.
-                    let r_hash = match crate::lightning::decode_hash32("order hash", hash) {
-                        Ok(bytes) => bytes,
-                        Err(e) => {
-                            tracing::error!("Order {} has an undecodable hash: {e}", invoice.id);
-                            continue;
-                        }
-                    };
-                    tracing::info!("Resubscribing order id - {}", invoice.id);
-                    if let Err(e) = invoice_subscribe(r_hash, None).await {
-                        tracing::error!("Ln node error {e}")
-                    }
-                }
-            }
-        }
-    }
-
     // Resubscribe to any in-flight anti-abuse bond hold invoices so a
     // restart doesn't strand a taker who paid the bond just before the
     // daemon went down. Inert when the feature is disabled.
@@ -481,6 +449,44 @@ async fn main() -> Result<()> {
     )
     .with_maintenance(maintenance)
     .with_lnd_sync(lnd_sync);
+
+    // Resubscribe to any in-flight hold invoices only now, with the
+    // AppContext in hand: `hold_invoice_settlement` needs it for
+    // `do_payment`, so recovering a crash between LND's SettleInvoice and
+    // the DB write has to run when the context exists. It used to run
+    // before `AppContext` was built and pass None, which left the payout
+    // unsent.
+    // A failure here means no in-flight hold invoice is resubscribed for the
+    // whole run, which is indistinguishable from "there were none" unless it is
+    // said out loud — the same silent-failure shape this path already had.
+    match find_held_invoices(get_db_pool().as_ref()).await {
+        Err(e) => tracing::error!(
+            "Could not load held invoices to resubscribe; in-flight trades will \
+             not be observed until the next restart: {e}"
+        ),
+        Ok(held_invoices) => {
+            for invoice in held_invoices.iter() {
+                if let Some(hash) = &invoice.hash {
+                    // `orders.hash` is hex text; LND's SubscribeSingleInvoiceRequest
+                    // wants the 32 raw bytes. Passing the 64 ASCII characters makes
+                    // every resubscribe fail, which is silent here because the error
+                    // is only logged — and a missed subscription looks exactly like
+                    // a seller who never paid.
+                    let r_hash = match crate::lightning::decode_hash32("order hash", hash) {
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            tracing::error!("Order {} has an undecodable hash: {e}", invoice.id);
+                            continue;
+                        }
+                    };
+                    tracing::info!("Resubscribing order id - {}", invoice.id);
+                    if let Err(e) = invoice_subscribe(r_hash, None, Some(ctx.clone())).await {
+                        tracing::error!("Ln node error {e}")
+                    }
+                }
+            }
+        }
+    }
 
     // Start scheduler for tasks
     start_scheduler(ctx.clone()).await;

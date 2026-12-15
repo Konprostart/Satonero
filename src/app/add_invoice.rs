@@ -147,6 +147,7 @@ pub async fn add_invoice_action(
         // The buyer just supplied their payout invoice, so this order
         // legitimately sits at `waiting-buyer-invoice`.
         HoldInvoiceOrigin::BuyerInvoice,
+        Some(ctx),
     )
     .await
     {

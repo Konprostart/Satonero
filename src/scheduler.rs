@@ -443,13 +443,13 @@ async fn job_reconcile_inflight_payouts(ctx: AppContext) {
             let claimed_before = Utc::now().timestamp() - grace_secs;
             match crate::db::find_inflight_payouts(pool, claimed_before).await {
                 Ok(inflight) => {
-                    for (order_id, payout_hash, payout_claimed_at) in inflight.into_iter() {
+                    for (order_id, payout_hash, claim_token) in inflight.into_iter() {
                         if let Err(e) = reconcile_inflight_payout(
                             &ctx,
                             &mut ln_client,
                             order_id,
                             &payout_hash,
-                            payout_claimed_at,
+                            claim_token,
                         )
                         .await
                         {
