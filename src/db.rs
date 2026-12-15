@@ -311,9 +311,24 @@ fn strip_sql_comments(sql: &str) -> String {
         .join("\n")
 }
 
-fn parse_add_column_statements(sql: &str) -> Option<Vec<(String, String)>> {
+/// The parts of a migration that the add-column reconciliation understands:
+/// the `ALTER TABLE ... ADD COLUMN` operations and the data backfill
+/// statements (`UPDATE ...`) that follow them.
+type AddColumnMigrationParts = (Vec<(String, String)>, Vec<String>);
+
+/// Split a migration's SQL into its `ALTER TABLE ... ADD COLUMN` operations
+/// and the backfill statements that follow them.
+///
+/// Only for the *mixed* migrations (ADD COLUMN + backfill): sqlx treats the
+/// whole file as one migration, so when the column already exists the
+/// add-column reconciliation must run the rest of the file itself instead
+/// of just recording the version. Pure add-column migrations return
+/// `(ops, [])`; SQL that is neither (arbitrary DDL/DML) returns `None`, so
+/// an unknown migration is never replayed blindly.
+fn split_add_column_migration_sql(sql: &str) -> Option<AddColumnMigrationParts> {
     let sql = strip_sql_comments(sql);
     let mut operations = Vec::new();
+    let mut other_statements = Vec::new();
 
     for statement in sql.split(';') {
         let statement = statement.trim();
@@ -322,29 +337,37 @@ fn parse_add_column_statements(sql: &str) -> Option<Vec<(String, String)>> {
         }
 
         let tokens: Vec<_> = statement.split_whitespace().collect();
-        if tokens.len() < 6
-            || !tokens[0].eq_ignore_ascii_case("ALTER")
-            || !tokens[1].eq_ignore_ascii_case("TABLE")
-            || !tokens[3].eq_ignore_ascii_case("ADD")
-            || !tokens[4].eq_ignore_ascii_case("COLUMN")
+        if tokens.len() >= 6
+            && tokens[0].eq_ignore_ascii_case("ALTER")
+            && tokens[1].eq_ignore_ascii_case("TABLE")
+            && tokens[3].eq_ignore_ascii_case("ADD")
+            && tokens[4].eq_ignore_ascii_case("COLUMN")
         {
-            return None;
+            let table_name = normalize_sql_identifier(tokens[2]);
+            let column_name = normalize_sql_identifier(tokens[5]);
+            if !table_name.is_empty() && !column_name.is_empty() {
+                operations.push((table_name, column_name));
+                continue;
+            }
         }
 
-        let table_name = normalize_sql_identifier(tokens[2]);
-        let column_name = normalize_sql_identifier(tokens[5]);
-
-        if table_name.is_empty() || column_name.is_empty() {
+        // Only a data backfill (`UPDATE ...`) is a recognised companion of
+        // an add-column statement. Any other statement kind (CREATE INDEX,
+        // arbitrary DDL) is not a shape this reconciliation replays: the
+        // migration must fail and be handled by hand instead.
+        let is_backfill = tokens
+            .first()
+            .is_some_and(|word| word.eq_ignore_ascii_case("UPDATE"));
+        if operations.is_empty() || !is_backfill {
             return None;
         }
-
-        operations.push((table_name, column_name));
+        other_statements.push(statement.to_string());
     }
 
     if operations.is_empty() {
         None
     } else {
-        Some(operations)
+        Some((operations, other_statements))
     }
 }
 
@@ -367,7 +390,14 @@ async fn reconcile_existing_add_column_migration(
             continue;
         }
 
-        let Some(operations) = parse_add_column_statements(migration.sql.as_str()) else {
+        // Pure add-column migrations yield only the column list; a mixed
+        // migration (ADD COLUMN + data backfill, e.g. the payout_claim_seq
+        // one) also yields its backfill statements, which must be replayed
+        // here because the column already exists and sqlx never ran the rest
+        // of the file.
+        let Some((operations, backfill_statements)) =
+            split_add_column_migration_sql(migration.sql.as_str())
+        else {
             continue;
         };
 
@@ -390,6 +420,21 @@ async fn reconcile_existing_add_column_migration(
             continue;
         }
 
+        // One transaction: the backfill (if any) and the migration record
+        // land together, so a failed backfill never marks the migration as
+        // applied and never leaves the row half-recovered.
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+        for statement in &backfill_statements {
+            // The statement text comes from the embedded migration file (not
+            // user input); it is the UPDATE backfill the migration declares.
+            sqlx::query(AssertSqlSafe(statement.as_str()))
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+        }
         sqlx::query(
             r#"
             INSERT OR IGNORE INTO _sqlx_migrations (
@@ -404,14 +449,18 @@ async fn reconcile_existing_add_column_migration(
         .bind(migration.version)
         .bind(&*migration.description)
         .bind(&*migration.checksum)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+        tx.commit()
+            .await
+            .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
 
         tracing::warn!(
             version = migration.version,
             description = %migration.description,
             duplicate_column,
+            backfilled = backfill_statements.len(),
             "Recorded existing add-column migration as already applied"
         );
 
@@ -7298,8 +7347,8 @@ mod migration_and_query_tests {
     }
 
     #[test]
-    fn parse_add_column_statements_accepts_only_pure_add_column_migrations() {
-        let ops = parse_add_column_statements(
+    fn split_add_column_migration_sql_accepts_add_column_and_update_only() {
+        let (ops, backfill) = split_add_column_migration_sql(
             "-- adds two columns\nALTER TABLE orders ADD COLUMN dev_fee INTEGER DEFAULT 0;\nALTER TABLE \"orders\" ADD COLUMN dev_fee_paid INTEGER NOT NULL DEFAULT 0;",
         )
         .expect("pure add-column migration parses");
@@ -7310,16 +7359,35 @@ mod migration_and_query_tests {
                 ("orders".to_string(), "dev_fee_paid".to_string()),
             ]
         );
+        assert!(
+            backfill.is_empty(),
+            "a pure add-column migration has no backfill"
+        );
 
-        // Mixed statement kinds: not a pure add-column migration.
-        assert!(parse_add_column_statements(
+        // The mixed shape (ADD COLUMN + backfill UPDATE): both parts are
+        // recognised, the UPDATE is the backfill the reconciliation replays.
+        let (ops, backfill) = split_add_column_migration_sql(
+            "ALTER TABLE orders ADD COLUMN payout_claim_seq integer;\nUPDATE orders SET payout_claim_seq = 1 WHERE payout_claim_seq IS NULL;",
+        )
+        .expect("add-column + backfill migration parses");
+        assert_eq!(
+            ops,
+            vec![("orders".to_string(), "payout_claim_seq".to_string())]
+        );
+        assert_eq!(backfill.len(), 1);
+        assert!(backfill[0].starts_with("UPDATE orders"));
+
+        // Other statement kinds (CREATE INDEX, arbitrary DDL) are not replayed.
+        assert!(split_add_column_migration_sql(
             "ALTER TABLE orders ADD COLUMN a INTEGER; CREATE INDEX i ON orders(a);"
         )
         .is_none());
+        // A backfill with no add-column cannot be anchored to a column.
+        assert!(split_add_column_migration_sql("UPDATE orders SET a = 1;").is_none());
         // Too few tokens.
-        assert!(parse_add_column_statements("ALTER TABLE orders ADD COLUMN").is_none());
+        assert!(split_add_column_migration_sql("ALTER TABLE orders ADD COLUMN").is_none());
         // Empty input.
-        assert!(parse_add_column_statements("-- only comments\n").is_none());
+        assert!(split_add_column_migration_sql("-- only comments\n").is_none());
     }
 
     #[tokio::test]
@@ -7374,6 +7442,281 @@ mod migration_and_query_tests {
                 .await
                 .unwrap();
         assert!(!not_reconciled);
+    }
+
+    // ── F1: payout_claim_seq mixed migration reconciliation ───────────────
+    //
+    // `20261214120000_order_payout_claim_seq.sql` is one migration that does
+    // ADD COLUMN + a backfill UPDATE. sqlx treats the whole file as one unit,
+    // so on a database that already has the column but no `_sqlx_migrations`
+    // row, `migrator.run` fails with "duplicate column name: payout_claim_seq"
+    // before the backfill ever runs. The reconciliation must replay the
+    // backfill and record the version in ONE transaction.
+
+    const PAYOUT_CLAIM_SEQ_MIGRATION: i64 = 20261214120000;
+
+    /// A pool that looks like an existing production database from before
+    /// the payout_claim_seq migration: everything applied, except that
+    /// migration (its column already exists) and no `_sqlx_migrations` row.
+    async fn pool_with_payout_claim_seq_but_no_record() -> SqlitePool {
+        let pool = migrated_pool().await;
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version = ?1")
+            .bind(PAYOUT_CLAIM_SEQ_MIGRATION)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            table_column_exists(&pool, "orders", "payout_claim_seq")
+                .await
+                .unwrap(),
+            "the column must already be there (the partial-upgrade shape)"
+        );
+        pool
+    }
+
+    async fn insert_payout_row(
+        pool: &SqlitePool,
+        hash: Option<&str>,
+        claimed_at: Option<i64>,
+        seq: Option<i64>,
+    ) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO orders (id, kind, event_id, status, premium, payment_method, \
+                    amount, fiat_code, fiat_amount, created_at, expires_at, \
+                    failed_payment, payment_attempts, dev_fee, dev_fee_paid, \
+                    payout_payment_hash, payout_claimed_at, payout_claim_seq) \
+             VALUES (?1, 'sell', 'ev1', 'settled-hold-invoice', 0, 'lightning', \
+                    100000, 'USD', 100, 1700000000, 1700086400, 0, 0, 0, 0, ?2, ?3, ?4)",
+        )
+        .bind(id)
+        .bind(hash)
+        .bind(claimed_at)
+        .bind(seq)
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn claim_seq_of(pool: &SqlitePool, id: Uuid) -> Option<i64> {
+        sqlx::query_scalar::<_, Option<i64>>("SELECT payout_claim_seq FROM orders WHERE id = ?1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn migration_recorded(pool: &SqlitePool, version: i64) -> bool {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = ?1")
+            .bind(version)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+            > 0
+    }
+
+    /// Scenario (a): existing DB with the column but no migration record.
+    /// The migrator fails with "duplicate column name: payout_claim_seq" (as
+    /// on a partially applied migration), the reconciliation recognises the
+    /// mixed migration, replays its backfill, records the version, and the
+    /// migrator then runs clean.
+    #[tokio::test]
+    async fn payout_claim_seq_migration_recovers_existing_column_without_record() {
+        let pool = pool_with_payout_claim_seq_but_no_record().await;
+        let claimed = insert_payout_row(&pool, Some(&"a1".repeat(32)), Some(1_000), None).await;
+
+        let migrator = sqlx::migrate!();
+        let err = migrator
+            .run(&pool)
+            .await
+            .expect_err("replaying the mixed migration must fail first");
+        let column = parse_duplicate_column_name(&err).expect("duplicate column error parses");
+        assert_eq!(column, "payout_claim_seq");
+
+        let reconciled = reconcile_existing_add_column_migration(&pool, &migrator, &column)
+            .await
+            .unwrap();
+        assert!(reconciled, "the mixed migration must be reconcilable");
+        assert!(migration_recorded(&pool, PAYOUT_CLAIM_SEQ_MIGRATION).await);
+
+        // The backfill ran: the live claim got its token (seq = 1), the
+        // hash and the claim timestamp are untouched.
+        assert_eq!(claim_seq_of(&pool, claimed).await, Some(1));
+        let (hash, at): (Option<String>, Option<i64>) = sqlx::query_as(
+            "SELECT payout_payment_hash, payout_claimed_at FROM orders WHERE id = ?1",
+        )
+        .bind(claimed)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(hash, Some("a1".repeat(32)));
+        assert_eq!(at, Some(1_000));
+
+        // And the migrator now runs clean.
+        migrator
+            .run(&pool)
+            .await
+            .expect("migrations run clean after recovery");
+    }
+
+    /// Scenario (b): the backfill runs ONLY over the rows the migration's
+    /// WHERE clause selects: hash + claim timestamp → seq = 1; a recovery
+    /// row (NULL claim timestamp) stays NULL; a row with no hash stays NULL;
+    /// an existing sequence is not overwritten.
+    #[tokio::test]
+    async fn payout_claim_seq_recovery_backfills_only_matching_rows() {
+        let pool = pool_with_payout_claim_seq_but_no_record().await;
+        let legacy = insert_payout_row(&pool, Some(&"b1".repeat(32)), Some(1_000), None).await;
+        let recovery = insert_payout_row(&pool, Some(&"b2".repeat(32)), None, None).await;
+        let no_hash = insert_payout_row(&pool, None, Some(1_000), None).await;
+        let already = insert_payout_row(&pool, Some(&"b3".repeat(32)), Some(2_000), Some(7)).await;
+
+        let migrator = sqlx::migrate!();
+        assert!(
+            reconcile_existing_add_column_migration(&pool, &migrator, "payout_claim_seq")
+                .await
+                .unwrap()
+        );
+
+        assert_eq!(
+            claim_seq_of(&pool, legacy).await,
+            Some(1),
+            "legacy claim backfilled"
+        );
+        assert_eq!(
+            claim_seq_of(&pool, recovery).await,
+            None,
+            "a recovery row (no claim timestamp) must stay NULL for the recovery claim"
+        );
+        assert_eq!(
+            claim_seq_of(&pool, no_hash).await,
+            None,
+            "a row with no payout hash is not a claim"
+        );
+        assert_eq!(
+            claim_seq_of(&pool, already).await,
+            Some(7),
+            "an existing sequence must not be overwritten"
+        );
+    }
+
+    /// Scenario (c): repeated recovery is idempotent — once the version is
+    /// recorded the reconciliation is a no-op for it, and even if it ran
+    /// again the backfill matches nothing new (already-correct values are
+    /// not touched).
+    #[tokio::test]
+    async fn payout_claim_seq_recovery_is_idempotent() {
+        let pool = pool_with_payout_claim_seq_but_no_record().await;
+        let legacy = insert_payout_row(&pool, Some(&"c1".repeat(32)), Some(1_000), None).await;
+        let migrator = sqlx::migrate!();
+
+        assert!(
+            reconcile_existing_add_column_migration(&pool, &migrator, "payout_claim_seq")
+                .await
+                .unwrap()
+        );
+        assert_eq!(claim_seq_of(&pool, legacy).await, Some(1));
+
+        // A second call: the version is recorded now, nothing changes.
+        let again = reconcile_existing_add_column_migration(&pool, &migrator, "payout_claim_seq")
+            .await
+            .unwrap();
+        assert!(!again, "an applied migration is not reconciled twice");
+        assert_eq!(claim_seq_of(&pool, legacy).await, Some(1));
+
+        // And re-running just the backfill SQL changes nothing: the WHERE
+        // clause excludes rows that already have a sequence.
+        let (_, backfill) = split_add_column_migration_sql(
+            migrator
+                .iter()
+                .find(|m| m.version == PAYOUT_CLAIM_SEQ_MIGRATION)
+                .unwrap()
+                .sql
+                .as_str(),
+        )
+        .unwrap();
+        for stmt in &backfill {
+            sqlx::query(AssertSqlSafe(stmt.as_str()))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            claim_seq_of(&pool, legacy).await,
+            Some(1),
+            "settled value kept"
+        );
+    }
+
+    /// Scenario (d): a failing backfill must NOT mark the migration as
+    /// applied and must not leave a half-recovered row behind. A trigger
+    /// makes the backfill UPDATE fail; the transaction rolls back, the
+    /// version stays unrecorded, and once the obstacle is gone the
+    /// reconciliation completes.
+    #[tokio::test]
+    async fn payout_claim_seq_recovery_failure_does_not_record_migration() {
+        let pool = pool_with_payout_claim_seq_but_no_record().await;
+        let legacy = insert_payout_row(&pool, Some(&"d1".repeat(32)), Some(1_000), None).await;
+        sqlx::query(
+            "CREATE TRIGGER payout_claim_seq_backfill_fails \
+             BEFORE UPDATE OF payout_claim_seq ON orders \
+             WHEN NEW.payout_claim_seq = 1 AND OLD.payout_claim_seq IS NULL \
+             BEGIN SELECT RAISE(ABORT, 'backfill blocked'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let migrator = sqlx::migrate!();
+        let failed =
+            reconcile_existing_add_column_migration(&pool, &migrator, "payout_claim_seq").await;
+        assert!(
+            failed.is_err(),
+            "the failing backfill must surface as an error"
+        );
+        assert!(
+            !migration_recorded(&pool, PAYOUT_CLAIM_SEQ_MIGRATION).await,
+            "a failed backfill must not mark the migration as applied"
+        );
+        assert_eq!(
+            claim_seq_of(&pool, legacy).await,
+            None,
+            "the rolled-back backfill must not leave a half-recovered value"
+        );
+
+        // Remove the obstacle: the recovery now succeeds.
+        sqlx::query("DROP TRIGGER payout_claim_seq_backfill_fails")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            reconcile_existing_add_column_migration(&pool, &migrator, "payout_claim_seq")
+                .await
+                .unwrap()
+        );
+        assert_eq!(claim_seq_of(&pool, legacy).await, Some(1));
+        assert!(migration_recorded(&pool, PAYOUT_CLAIM_SEQ_MIGRATION).await);
+    }
+
+    /// Scenario (e): a fresh database applies every migration from scratch,
+    /// including the mixed payout_claim_seq one, and the run is clean.
+    #[tokio::test]
+    async fn payout_claim_seq_migration_applies_on_a_fresh_database() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!()
+            .run(&pool)
+            .await
+            .expect("a fresh database must apply every migration");
+
+        assert!(table_column_exists(&pool, "orders", "payout_claim_seq")
+            .await
+            .unwrap());
+        assert!(migration_recorded(&pool, PAYOUT_CLAIM_SEQ_MIGRATION).await);
     }
 
     // ── legacy disputes-table token-column migration ─────────────────────
