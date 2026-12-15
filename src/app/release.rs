@@ -398,7 +398,51 @@ pub async fn release_action(
     .await
     .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
 
-    if result.rows_affected() == 0 {
+    // The DB UPDATE can lose to the settlement callback
+    // (`hold_invoice_settlement`): LND's SETTLED replay may land between our
+    // `settle_seller_hold_invoice` call and this UPDATE, and the callback
+    // performs the very same transition itself (status settle-hold-invoice +
+    // hold_settled_at + payout_payment_hash, guarded on the pre-settlement
+    // state) before we do. In that case it also enqueued `Released` and
+    // started `do_payment`; everything *else* in the release (dispute close,
+    // child order, bonds, seller notices) is still ours to do — returning
+    // here would silently drop it.
+    //
+    // So a failed CAS is not automatically "somebody else finished": only
+    // when the row matches the callback's shape — `settled-hold-invoice` and
+    // the payout hash of *our* buyer invoice — is the callback the winner.
+    // Any other status (cancelled, a finished trade, another payout's hash)
+    // still means the order is no longer ours to release.
+    let won_by_callback = if result.rows_affected() == 0 {
+        let settled_hash = order
+            .buyer_invoice
+            .as_deref()
+            .and_then(|invoice| decode_invoice(invoice).ok())
+            .map(|invoice| bytes_to_string(invoice.payment_hash().as_ref()));
+        let row: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT status, payout_payment_hash FROM orders WHERE id = ?")
+                .bind(order.id)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+        // Only the row that already reached `settled-hold-invoice` with the
+        // payout hash of *our* buyer invoice is the callback's shape: the
+        // callback (or a concurrent release) made the transition, so this
+        // release still owns the rest of the work (only the parts the
+        // callback already did — `Released`, `do_payment` — are skipped
+        // below). Any other status, or a missing/different hash, means the
+        // order is no longer ours to release.
+        matches!(
+            &row,
+            Some((status, Some(hash)))
+                if *status == Status::SettledHoldInvoice.to_string()
+                    && settled_hash.as_deref() == Some(hash.as_str())
+        )
+    } else {
+        false
+    };
+
+    if result.rows_affected() == 0 && !won_by_callback {
         tracing::warn!(
             "Order {} not transitioned to settled-hold-invoice: status changed concurrently",
             order.id
@@ -415,15 +459,19 @@ pub async fn release_action(
     close_dispute_after_user_resolution(ctx, &order, DisputeStatus::Released, my_keys, "release")
         .await;
 
-    enqueue_order_msg(
-        None,
-        Some(order.id),
-        Action::Released,
-        None,
-        buyer_pubkey,
-        None,
-    )
-    .await;
+    if !won_by_callback {
+        // The callback already sent `Released` for the buyer when it won the
+        // transition; sending it twice would duplicate the notice.
+        enqueue_order_msg(
+            None,
+            Some(order.id),
+            Action::Released,
+            None,
+            buyer_pubkey,
+            None,
+        )
+        .await;
+    }
 
     // Handle child order for range orders. A spawned remainder means the
     // range continues, so the maker stays committed and its bond stays
@@ -524,7 +572,11 @@ pub async fn release_action(
     // bond release is logged but does not block trade finalization.
     bond::release_taker_bonds_for_order_or_warn(pool, order.id, "release_action").await;
 
-    // Finally we try to pay buyer's invoice
+    // Finally we try to pay buyer's invoice. When the callback won the
+    // transition it already started this payout (`do_payment` under the
+    // recovery claim); running it again is safe — the claim CAS makes the
+    // second call a no-op — so it is kept as a safety net if the callback's
+    // own call was deferred (LND not synced) or errored before the claim.
     let _ = do_payment(ctx, order, request_id).await;
 
     Ok(())
@@ -2688,6 +2740,253 @@ mod tests {
         assert!(actions.contains(&Action::Rate));
     }
 
+    /// Escrow stub that makes the settlement callback win the race: inside
+    /// `settle_hold_invoice` (the LND SettleInvoice call) it performs the
+    /// same DB transition `hold_invoice_settlement` does — status + escrow
+    /// timestamp + payout hash — and enqueues `Released`, exactly like the
+    /// SETTLED replay would while `release_action` is still between the
+    /// settle call and its own DB write.
+    struct CallbackWinsEscrow {
+        pool: sqlx::SqlitePool,
+        order_id: uuid::Uuid,
+        hold_hash: String,
+        payout_invoice: String,
+        buyer: PublicKey,
+    }
+
+    #[async_trait]
+    impl EscrowBackend for CallbackWinsEscrow {
+        async fn create_hold_invoice(
+            &mut self,
+            _description: &str,
+            _amount: i64,
+        ) -> Result<(String, Vec<u8>, Vec<u8>), MostroError> {
+            Ok(("lnbc1".to_string(), vec![0u8; 32], vec![1u8; 32]))
+        }
+
+        async fn settle_hold_invoice(&mut self, _preimage: &str) -> Result<(), MostroError> {
+            let payout_hash = crate::util::bytes_to_string(
+                decode_invoice(&self.payout_invoice)
+                    .unwrap()
+                    .payment_hash()
+                    .as_ref(),
+            );
+            let now = chrono::Utc::now().timestamp();
+            let updated = sqlx::query(
+                "UPDATE orders SET status = ?, hold_settled_at = ?, payout_payment_hash = ? \
+                 WHERE id = ? AND status IN (?, ?) \
+                   AND (hold_settled_at IS NULL OR hold_settled_at = 0)",
+            )
+            .bind(Status::SettledHoldInvoice.to_string())
+            .bind(now)
+            .bind(&payout_hash)
+            .bind(self.order_id)
+            .bind(Status::FiatSent.to_string())
+            .bind(Status::Dispute.to_string())
+            .execute(&self.pool)
+            .await
+            .unwrap();
+            assert_eq!(updated.rows_affected(), 1, "callback wins the transition");
+            // The callback's `Released` notice (it sends one when it wins).
+            enqueue_order_msg(
+                None,
+                Some(self.order_id),
+                Action::Released,
+                None,
+                self.buyer,
+                None,
+            )
+            .await;
+            let _ = &self.hold_hash;
+            Ok(())
+        }
+
+        async fn cancel_hold_invoice(&mut self, _hash: &str) -> Result<(), MostroError> {
+            Ok(())
+        }
+    }
+
+    /// P2, callback wins: the settlement callback completes the transition
+    /// while `release_action` is between LND settle and its DB write. The
+    /// manual release must NOT drop the rest of its work — child order, bond
+    /// resolution, dispute close, seller notices — and must not duplicate
+    /// the buyer's `Released`.
+    #[tokio::test]
+    async fn release_action_continues_when_the_settlement_callback_won() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let next_seller = Keys::generate().public_key();
+        let mut order = fiat_sent_sell_order(seller, buyer);
+        order.buyer_invoice = Some(EXPIRED_INVOICE.to_string());
+        order.status = Status::Dispute.to_string();
+        order.seller_dispute = true;
+        order.max_amount = Some(100);
+        order.min_amount = Some(10);
+        order.fiat_amount = 40;
+        order.next_trade_pubkey = Some(Keys::generate().public_key().to_string());
+        order.next_trade_index = Some(9);
+        let order = order.create(&pool).await.unwrap();
+        Dispute::new(order.id, Status::Dispute.to_string())
+            .create(&pool)
+            .await
+            .unwrap();
+        let event = create_unwrapped_message_with_pubkey(seller);
+        let msg = release_message(
+            order.id,
+            Some(Payload::NextTrade(next_seller.to_string(), 2)),
+        );
+        let my_keys = Keys::generate();
+        let mut escrow = CallbackWinsEscrow {
+            pool: pool.clone(),
+            order_id: order.id,
+            hold_hash: "zz".repeat(32),
+            payout_invoice: EXPIRED_INVOICE.to_string(),
+            buyer,
+        };
+
+        let result = release_action(&ctx, msg, &event, &my_keys, &mut escrow).await;
+        assert!(result.is_ok(), "release must still succeed: {result:?}");
+
+        // The order is settled (callback's transition stands) ...
+        let db_order = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(db_order.status, Status::SettledHoldInvoice.to_string());
+
+        // ... the release's own remaining work happened: dispute closed,
+        // seller notices queued, and the range child order created.
+        let dispute = crate::db::find_dispute_by_order_id(&pool, order.id)
+            .await
+            .unwrap();
+        assert_eq!(dispute.status, DisputeStatus::Released.to_string());
+        let actions = queued_actions_for(order.id).await;
+        assert!(
+            actions.contains(&Action::HoldInvoicePaymentSettled),
+            "seller notice must not be skipped: {actions:?}"
+        );
+        assert!(
+            actions.contains(&Action::Rate),
+            "seller rate must not be skipped"
+        );
+        let child: Order =
+            sqlx::query_as::<_, Order>("SELECT * FROM orders WHERE range_parent_id = ?")
+                .bind(order.id)
+                .fetch_one(&pool)
+                .await
+                .expect("the range child order must not be skipped");
+        assert_eq!(child.status, Status::Pending.to_string());
+
+        // The buyer's Released notice is sent once — by the callback — not
+        // duplicated by the release.
+        let released_count = actions.iter().filter(|a| **a == Action::Released).count();
+        assert_eq!(
+            released_count, 1,
+            "Released must be enqueued exactly once, got {released_count}"
+        );
+    }
+
+    /// P2, release wins: when the manual release makes the transition first,
+    /// a later settlement callback is a no-op and nothing is duplicated.
+    #[tokio::test]
+    async fn release_action_wins_and_a_late_callback_is_a_noop() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let mut order = fiat_sent_sell_order(seller, buyer);
+        order.buyer_invoice = Some(EXPIRED_INVOICE.to_string());
+        order.hash = Some("70".repeat(32));
+        let order = order.create(&pool).await.unwrap();
+        let event = create_unwrapped_message_with_pubkey(seller);
+        let msg = release_message(order.id, None);
+        let my_keys = Keys::generate();
+        let mut escrow = StubEscrow;
+
+        let result = release_action(&ctx, msg, &event, &my_keys, &mut escrow).await;
+        assert!(result.is_ok());
+
+        let after_release = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(after_release.status, Status::SettledHoldInvoice.to_string());
+        let released_before = queued_actions_for(order.id)
+            .await
+            .iter()
+            .filter(|a| **a == Action::Released)
+            .count();
+
+        // The SETTLED replay arrives late: the callback sees the order already
+        // transitioned and does nothing.
+        let outcome = crate::flow::hold_invoice_settlement(
+            order.hash.as_deref().unwrap(),
+            &pool,
+            Some(&ctx),
+            &my_keys,
+        )
+        .await;
+        assert!(outcome.is_ok());
+        let released_after = queued_actions_for(order.id)
+            .await
+            .iter()
+            .filter(|a| **a == Action::Released)
+            .count();
+        assert_eq!(
+            released_after, released_before,
+            "a late callback must not send a second Released"
+        );
+        let after_callback = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(
+            after_callback.status,
+            Status::SettledHoldInvoice.to_string()
+        );
+    }
+
+    /// P2, repeated callbacks: the callback itself is idempotent — a second
+    /// SETTLED replay for the same invoice is a no-op and does not re-notify.
+    #[tokio::test]
+    async fn settlement_callback_is_idempotent_when_repeated() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let mut order = fiat_sent_sell_order(seller, buyer);
+        order.buyer_invoice = Some(EXPIRED_INVOICE.to_string());
+        order.hash = Some("71".repeat(32));
+        let order = order.create(&pool).await.unwrap();
+        let my_keys = Keys::generate();
+        let hash = order.hash.clone().unwrap();
+
+        // First callback: takes the transition.
+        crate::flow::hold_invoice_settlement(&hash, &pool, None, &my_keys)
+            .await
+            .unwrap();
+        let after_first = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(after_first.status, Status::SettledHoldInvoice.to_string());
+        let first_released = queued_actions_for(order.id)
+            .await
+            .iter()
+            .filter(|a| **a == Action::Released)
+            .count();
+        assert_eq!(
+            first_released, 1,
+            "the winning callback sends Released once"
+        );
+
+        // Second callback (a duplicate replay): no-op.
+        crate::flow::hold_invoice_settlement(&hash, &pool, None, &my_keys)
+            .await
+            .unwrap();
+        let second_released = queued_actions_for(order.id)
+            .await
+            .iter()
+            .filter(|a| **a == Action::Released)
+            .count();
+        assert_eq!(
+            second_released, first_released,
+            "a repeated callback must not duplicate Released"
+        );
+    }
+
     #[tokio::test]
     async fn release_action_closes_open_dispute() {
         // Arrange: disputed order with an open dispute row.
@@ -3724,6 +4023,16 @@ mod tests {
         (order.id, hash, token)
     }
 
+    /// The claim identity token (`payout_claim_seq`), not the wall-clock
+    /// `payout_claimed_at` — tests must compare the token with the token.
+    async fn claim_seq_of(pool: &SqlitePool, id: uuid::Uuid) -> Option<i64> {
+        sqlx::query_scalar::<_, Option<i64>>("SELECT payout_claim_seq FROM orders WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
     async fn marker_of(pool: &SqlitePool, id: uuid::Uuid) -> Option<String> {
         sqlx::query_scalar::<_, Option<String>>(
             "SELECT payout_payment_hash FROM orders WHERE id = ?",
@@ -4256,13 +4565,6 @@ mod tests {
         let pool = create_test_pool().await;
         let ctx = build_ctx(&pool);
         let (id, hash, token) = settled_order_with_marker(&pool).await;
-        let old_token = sqlx::query_scalar::<_, Option<i64>>(
-            "SELECT payout_claimed_at FROM orders WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
         let mut ln = StubLnClient {
             status: None, // Ok(None) - LND has no record
             error: false,
@@ -4278,22 +4580,16 @@ mod tests {
             Some(hash.as_str()),
             "the marker must keep its hash on NotFound"
         );
-        // The claim token moved forward (reclaim) instead of the row being
-        // cleared/re-armed by a failure path.
-        let new_token = sqlx::query_scalar::<_, Option<i64>>(
-            "SELECT payout_claimed_at FROM orders WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        // The claim token (the monotonic seq) moved strictly forward (reclaim)
+        // instead of the row being cleared/re-armed by a failure path.
+        let new_token = claim_seq_of(&pool, id).await;
         assert!(
             new_token.is_some(),
             "the stale claim must be taken over, not cleared"
         );
         assert!(
-            new_token >= old_token,
-            "the reclaim token must not move backwards"
+            new_token.unwrap() > token,
+            "the reclaim token must strictly advance: {token} -> {new_token:?}"
         );
         let db_order = Order::by_id(&pool, id).await.unwrap().unwrap();
         assert_eq!(db_order.status, Status::SettledHoldInvoice.to_string());
@@ -4329,17 +4625,11 @@ mod tests {
             .await
             .unwrap();
 
-        let after_claimed_at = sqlx::query_scalar::<_, Option<i64>>(
-            "SELECT payout_claimed_at FROM orders WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        match after_claimed_at {
+        let after = claim_seq_of(&pool, id).await;
+        match after {
             Some(new_token) => assert!(
-                new_token >= token,
-                "the claim must be taken over or refreshed, never moved backwards"
+                new_token > token,
+                "the claim token (seq) must strictly advance on a reclaim: {token} -> {new_token}"
             ),
             None => panic!("the marker hash must stay after a reclaim"),
         }

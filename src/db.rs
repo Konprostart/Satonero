@@ -1330,29 +1330,21 @@ pub async fn claim_order_payout(
     // `payout_claim_seq` is the claim's identity token, bumped in the same
     // UPDATE so no two claims — even in the same second, or across a release
     // that resets the timestamp to NULL — ever share a token.
-    let result = sqlx::query(
+    let seq: Option<i64> = sqlx::query_scalar(
         "UPDATE orders \
          SET payout_payment_hash = COALESCE(payout_payment_hash, ?1), payout_claimed_at = ?2, \
              payout_claim_seq = COALESCE(payout_claim_seq, 0) + 1 \
          WHERE id = ?3 AND status = 'settled-hold-invoice' \
            AND (payout_payment_hash IS NULL \
-                OR (payout_payment_hash = ?1 AND payout_claimed_at IS NULL))",
+                OR (payout_payment_hash = ?1 AND payout_claimed_at IS NULL)) \
+         RETURNING payout_claim_seq",
     )
     .bind(payment_hash)
     .bind(claimed_at)
     .bind(order_id)
-    .execute(pool)
+    .fetch_optional(pool)
     .await
     .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
-
-    if result.rows_affected() == 0 {
-        return Ok(None);
-    }
-    let seq: Option<i64> = sqlx::query_scalar("SELECT payout_claim_seq FROM orders WHERE id = ?1")
-        .bind(order_id)
-        .fetch_one(pool)
-        .await
-        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
     Ok(seq)
 }
 
@@ -1391,28 +1383,20 @@ pub async fn reclaim_order_payout(
     // nobody else holds (`payout_claim_seq + 1`), or a stale caller's
     // touch/clear/fail scoped to the old token would match the new claim.
     // `payout_claimed_at` is restamped to `now` so the grace window restarts.
-    let result = sqlx::query(
+    let seq: Option<i64> = sqlx::query_scalar(
         "UPDATE orders \
          SET payout_claimed_at = ?1, payout_claim_seq = COALESCE(payout_claim_seq, 0) + 1 \
          WHERE id = ?2 AND status = 'settled-hold-invoice' \
-           AND payout_payment_hash = ?3 AND payout_claim_seq = ?4",
+           AND payout_payment_hash = ?3 AND payout_claim_seq = ?4 \
+         RETURNING payout_claim_seq",
     )
     .bind(reclaimed_at)
     .bind(order_id)
     .bind(payment_hash)
     .bind(previous_claim_seq)
-    .execute(pool)
+    .fetch_optional(pool)
     .await
     .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
-
-    if result.rows_affected() == 0 {
-        return Ok(None);
-    }
-    let seq: Option<i64> = sqlx::query_scalar("SELECT payout_claim_seq FROM orders WHERE id = ?1")
-        .bind(order_id)
-        .fetch_one(pool)
-        .await
-        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
     Ok(seq)
 }
 
@@ -1451,27 +1435,20 @@ pub async fn touch_order_payout_claim(
     let refreshed_at = chrono::Utc::now().timestamp();
     // The refresh is a new claim identity too: bump the sequence so a stale
     // snapshot of the previous token can never match the refreshed claim.
-    let result = sqlx::query(
+    let seq: Option<i64> = sqlx::query_scalar(
         "UPDATE orders \
          SET payout_claimed_at = ?1, payout_claim_seq = COALESCE(payout_claim_seq, 0) + 1 \
          WHERE id = ?2 AND payout_payment_hash = ?3 AND payout_claim_seq IS ?4 \
-           AND status = 'settled-hold-invoice'",
+           AND status = 'settled-hold-invoice' \
+         RETURNING payout_claim_seq",
     )
     .bind(refreshed_at)
     .bind(order_id)
     .bind(payment_hash)
     .bind(claimed_at)
-    .execute(pool)
+    .fetch_optional(pool)
     .await
     .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
-    if result.rows_affected() == 0 {
-        return Ok(None);
-    }
-    let seq: Option<i64> = sqlx::query_scalar("SELECT payout_claim_seq FROM orders WHERE id = ?1")
-        .bind(order_id)
-        .fetch_one(pool)
-        .await
-        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
     Ok(seq)
 }
 
@@ -4785,6 +4762,13 @@ mod tests {
         }
     }
 
+    /// The backfill statement exactly as the migration runs it.
+    const BACKFILL_CLAIM_SEQ_SQL: &str = "UPDATE orders
+        SET payout_claim_seq = 1
+        WHERE payout_payment_hash IS NOT NULL
+          AND payout_claimed_at IS NOT NULL
+          AND payout_claim_seq IS NULL";
+
     async fn setup_shared_orders_db() -> SharedFilePool {
         let path =
             std::env::temp_dir().join(format!("satonero-reclaim-{}.sqlite", uuid::Uuid::new_v4()));
@@ -5058,6 +5042,131 @@ mod tests {
             re_claimed, second,
             "the fresh claim must not reuse the token of the released claim"
         );
+    }
+
+    /// P1: legacy claim from before `payout_claim_seq` existed —
+    /// `settled-hold-invoice` row with a payout hash and a claim timestamp
+    /// but a NULL sequence. Without the backfill the reconcile can never
+    /// reclaim it (`reclaim_order_payout` matches on `payout_claim_seq = ?`,
+    /// and a NULL reads as "never claimed"). The migration's backfill gives
+    /// those rows a token; afterwards the reclaim works and the hash and the
+    /// timestamp history are untouched.
+    #[tokio::test]
+    async fn test_legacy_claim_backfill_restores_the_reclaim_path() {
+        let pool = setup_orders_db().await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        let hash = "9a".repeat(32);
+        let claimed_at = 1_000_i64;
+        // A pre-migration row: hash + claimed timestamp, no sequence.
+        insert_settled_order(&pool, id, "settled-hold-invoice").await;
+        sqlx::query(
+            "UPDATE orders SET payout_payment_hash = ?1, payout_claimed_at = ?2 WHERE id = ?3",
+        )
+        .bind(&hash)
+        .bind(claimed_at)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(seq_of(&pool, id).await, None, "legacy row has no sequence");
+
+        // The backfill statement from the migration.
+        let backfilled = sqlx::query(BACKFILL_CLAIM_SEQ_SQL)
+            .execute(&pool)
+            .await
+            .unwrap()
+            .rows_affected();
+        assert_eq!(backfilled, 1, "the legacy claim must get a token");
+        let seq = seq_of(&pool, id).await.expect("backfilled claim has a seq");
+        assert!(seq >= 1, "the token must be usable in a CAS");
+
+        // The reclaim (the NotFound path of reconciliation) now works on it.
+        let reclaimed = super::reclaim_order_payout(&pool, id, &hash, seq)
+            .await
+            .unwrap()
+            .expect("a backfilled claim must be reclaimable");
+        assert!(reclaimed > seq, "the reclaim must advance the token");
+        assert_eq!(
+            payout_hash_of(&pool, id).await.as_deref(),
+            Some(hash.as_str()),
+            "the backfill and the reclaim must not touch the payment hash"
+        );
+        assert!(
+            claimed_at_of(&pool, id).await.is_some(),
+            "the claim timestamp history is kept (only restamped by reclaim)"
+        );
+    }
+
+    /// P1: the backfill must not blind-fill every hash. A recovery row (hash
+    /// written by the settlement recovery, never claimed — `payout_claimed_at`
+    /// NULL) keeps its NULL sequence so `claim_order_payout` takes it over as
+    /// the recovery claim; a row with no hash is not a claim at all; and a row
+    /// that already has a sequence is left alone.
+    #[tokio::test]
+    async fn test_legacy_backfill_only_touches_claimed_rows() {
+        let pool = setup_orders_db().await.unwrap();
+
+        // Recovery row: hash, no claim timestamp, no sequence.
+        let recovery = uuid::Uuid::new_v4();
+        insert_inflight_order(&pool, recovery, &"9b".repeat(32), None).await;
+
+        // A normal unclaimed order (no hash at all).
+        let unmarked = uuid::Uuid::new_v4();
+        insert_settled_order(&pool, unmarked, "settled-hold-invoice").await;
+
+        // A row that already has a sequence (claimed after the migration).
+        let modern = uuid::Uuid::new_v4();
+        insert_inflight_order(&pool, modern, &"9c".repeat(32), Some(1_200)).await;
+        let modern_seq = seq_of(&pool, modern).await.expect("modern claim has seq");
+
+        // A finished trade (success) that still carries a hash and timestamp.
+        let finished = uuid::Uuid::new_v4();
+        insert_settled_order(&pool, finished, "success").await;
+        sqlx::query(
+            "UPDATE orders SET payout_payment_hash = ?1, payout_claimed_at = ?2 WHERE id = ?3",
+        )
+        .bind("9d".repeat(32))
+        .bind(1_500_i64)
+        .bind(finished)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let backfilled = sqlx::query(BACKFILL_CLAIM_SEQ_SQL)
+            .execute(&pool)
+            .await
+            .unwrap()
+            .rows_affected();
+
+        assert_eq!(
+            seq_of(&pool, recovery).await,
+            None,
+            "a recovery row stays unclaimed (NULL seq) for the recovery claim"
+        );
+        assert_eq!(
+            seq_of(&pool, unmarked).await,
+            None,
+            "a row with no payout hash is not a claim"
+        );
+        assert_eq!(
+            seq_of(&pool, modern).await,
+            Some(modern_seq),
+            "an existing sequence must not be overwritten"
+        );
+        // Exactly the one row that had a hash AND a claim timestamp (the
+        // finished trade) is backfilled. Its token is inert — a finished trade
+        // never reaches reconcile (`find_inflight_payouts` requires
+        // settled-hold-invoice) — but the count pins the predicate: the
+        // recovery row (NULL timestamp) and the modern row (already a seq)
+        // are not touched, and a row without a hash is not a claim at all.
+        assert_eq!(backfilled, 1, "only rows with hash AND claim timestamp");
+
+        // The recovery row can still be taken by the recovery claim.
+        let claimed = super::claim_order_payout(&pool, recovery, &"9b".repeat(32))
+            .await
+            .unwrap()
+            .expect("the recovery claim must still work for a NULL-seq row");
+        assert_eq!(seq_of(&pool, recovery).await, Some(claimed));
     }
 
     /// A concurrent reclaimer with the same observed value loses: only one
