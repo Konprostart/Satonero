@@ -2467,38 +2467,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn slash_settle_transport_failure_leaves_bond_locked() {
-        // Real LND transport failure: the bond stays `Locked` so a
-        // future admin retry can re-attempt the slash. The CAS must
-        // NOT have flipped the row to `PendingPayout`.
-        let pool = setup_pool().await;
-        let order = fixture_order(Kind::Sell, maker_pk(), taker_pk());
-        insert_order_row(&pool, &order).await;
-        let bond = insert_bond(&pool, order.id, taker_pk(), BondState::Locked).await;
-        let mut ln = StubSettle::new();
-        ln.fail_next_with("code=Unavailable: connection refused");
-        let res = BondResolution {
-            slash_seller: false,
-            slash_buyer: true,
-        };
-
-        apply_bond_resolution(&pool, &mut ln, &order, &res, BondSlashReason::LostDispute)
-            .await
-            .unwrap();
-
-        let state: (String,) = sqlx::query_as("SELECT state FROM bonds WHERE id = ?")
-            .bind(bond.id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(
-            state.0,
-            BondState::Locked.to_string(),
-            "transient settle failure must leave the bond Locked for admin retry"
-        );
-    }
-
     // ── Phase 4 — timeout-slash dispatch ────────────────────────────────────
 
     use crate::config::types::{AntiAbuseBondSettings, BondApplyTo};
@@ -3149,11 +3117,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timeout_slash_transient_settle_failure_leaves_bond_locked_and_no_notice() {
-        // A transient settle failure leaves the bond Locked (the apply
-        // primitive is best-effort). The dispatch must re-read the row and
-        // report None, so the caller never sends a forfeiture notice for a
-        // bond whose HTLC is still the user's.
+    async fn timeout_slash_settle_failure_records_the_slash_for_retry() {
+        // The scheduler moves the order on after this call, so nothing
+        // reads its waiting status again: the slash a failed settle left
+        // undone must be recorded on the bond itself, or it is lost.
         let pool = setup_pool().await;
         let order = waiting_order(
             Kind::Sell,
@@ -3175,11 +3142,17 @@ mod tests {
             result.is_none(),
             "an unconfirmed slash must not be reported to the caller"
         );
-        assert_eq!(
-            read_bond_state(&pool, bond.id).await,
-            BondState::Locked.to_string(),
-            "transient settle failure must leave the bond Locked for retry"
-        );
+        let row: (String, Option<String>, Option<String>, Option<i64>) = sqlx::query_as(
+            "SELECT state, slashed_reason, payout_recipient, slashed_at FROM bonds WHERE id = ?",
+        )
+        .bind(bond.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.0, "pending-settle", "the slash must stay owed");
+        assert_eq!(row.1, Some(BondSlashReason::Timeout.to_string()));
+        assert_eq!(row.2.as_deref(), Some(maker_pk()));
+        assert_eq!(row.3, None, "the bond is not slashed until it settles");
     }
 
     #[tokio::test]
@@ -4213,11 +4186,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apply_transient_settle_failure_returns_no_row() {
-        // Load-bearing: a transient settle failure leaves the bond Locked,
-        // so the slash is unconfirmed and MUST NOT be returned — the caller
-        // never tells a user their bond was forfeited while the HTLC is
-        // still theirs.
+    async fn apply_settle_failure_records_the_slash_for_retry() {
+        // The order leaves `Dispute` right after this call and the solver's
+        // directive is stored nowhere else: the slash a failed settle left
+        // undone must be recorded on the bond itself, or it is lost.
         let pool = setup_pool().await;
         let order = fixture_order(Kind::Sell, maker_pk(), taker_pk());
         insert_order_row(&pool, &order).await;
@@ -4235,11 +4207,17 @@ mod tests {
                 .unwrap();
 
         assert!(slashed.is_empty(), "unconfirmed slash yields no notice");
-        assert_eq!(
-            read_bond_state(&pool, bond.id).await,
-            BondState::Locked.to_string(),
-            "bond stays Locked for an admin retry"
-        );
+        let row: (String, Option<String>, Option<String>, Option<i64>) = sqlx::query_as(
+            "SELECT state, slashed_reason, payout_recipient, slashed_at FROM bonds WHERE id = ?",
+        )
+        .bind(bond.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.0, "pending-settle", "the slash must stay owed");
+        assert_eq!(row.1, Some(BondSlashReason::LostDispute.to_string()));
+        assert_eq!(row.2.as_deref(), Some(maker_pk()));
+        assert_eq!(row.3, None, "the bond is not slashed until it settles");
     }
 
     #[tokio::test]
@@ -4638,10 +4616,9 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(
-            ln.calls(),
-            vec![stub_preimage()],
-            "settle is still attempted before the CAS no-op is discovered"
+        assert!(
+            ln.calls().is_empty(),
+            "a bond that is no longer Locked is not settled by this call"
         );
         let row: (String, Option<String>) =
             sqlx::query_as("SELECT state, slashed_reason FROM bonds WHERE id = ?")
@@ -4658,10 +4635,10 @@ mod tests {
 
     #[tokio::test]
     async fn slash_one_cas_db_error_is_propagated() {
-        // A DB-level failure on the CAS itself (after the HTLC is already
-        // settled) must surface as `Err`: the row is still `Locked`, so the
-        // timeout scheduler has to keep the order eligible and retry
-        // instead of treating the slash as handled.
+        // A DB-level failure while recording the slash must surface as
+        // `Err`: the row is still `Locked` and says nothing of the slash,
+        // so the timeout scheduler has to keep the order eligible and retry
+        // instead of treating the slash as handled. Nothing is settled.
         let pool = setup_pool().await;
         let order = fixture_order(Kind::Sell, maker_pk(), taker_pk());
         insert_order_row(&pool, &order).await;
@@ -4683,10 +4660,9 @@ mod tests {
         .await;
 
         assert!(result.is_err(), "a failed CAS must not report success");
-        assert_eq!(
-            ln.calls(),
-            vec![stub_preimage()],
-            "settle is attempted before the failed CAS is discovered"
+        assert!(
+            ln.calls().is_empty(),
+            "no settle for a slash that could not be recorded"
         );
     }
 
