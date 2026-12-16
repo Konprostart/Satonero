@@ -1,13 +1,11 @@
 use crate::app::bond::{self, BondSlashReason};
 use crate::app::context::AppContext;
+use crate::app::dispute::close_dispute_after_resolution;
 use crate::db::{
-    ensure_dispute_finalize_permission, find_dispute_by_order_id, is_assigned_solver,
-    is_dispute_taken_by_admin,
+    ensure_dispute_finalize_permission, is_assigned_solver, is_dispute_taken_by_admin,
 };
-use crate::nip33::{create_dispute_event_tags, new_dispute_event};
 use crate::util::{enqueue_order_msg, get_order, settle_seller_hold_invoice, update_order_event};
 
-use mostro_core::db::Crud;
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::*;
 use std::str::FromStr;
@@ -93,14 +91,17 @@ where
     let bond_resolution = bond::extract_bond_resolution(&msg);
     bond::validate_bond_resolution(pool, &order, &bond_resolution).await?;
 
-    // Resolve the dispute initiator *before* the settle (#805, same class as
-    // the fix applied to `admin_cancel`). `settle_seller_hold_invoice` is
-    // irreversible: resolving the initiator afterwards meant a rejected
-    // request had already moved the escrow, and the early return then also
-    // skipped the `AdminSettled` fan-out and the bond resolution below.
-    let dispute_initiator = match (order.seller_dispute, order.buyer_dispute) {
-        (true, false) => "seller",
-        (false, true) => "buyer",
+    // Refuse ambiguous initiator flags *before* the settle (#805, same class
+    // as the fix applied to `admin_cancel`). `settle_seller_hold_invoice` is
+    // irreversible: refusing afterwards meant a rejected request had already
+    // moved the escrow, and the early return then also skipped the
+    // `AdminSettled` fan-out and the bond resolution below.
+    //
+    // Only the refusal happens here. `close_dispute_after_resolution` derives
+    // the initiator for its event tag from the same two flags, so one of the
+    // exactly-one-flag pair below is what it needs, not a value passed down.
+    match (order.seller_dispute, order.buyer_dispute) {
+        (true, false) | (false, true) => {}
         (seller_dispute, buyer_dispute) => {
             // Only reachable through a corrupted row — `dispute_action`
             // gates on `Active`/`FiatSent`, so exactly one flag is set by
@@ -113,7 +114,7 @@ where
             );
             return Err(MostroInternalErr(ServiceError::DisputeEventError));
         }
-    };
+    }
 
     // Settle seller hold invoice
     settle_seller_hold_invoice(event, ln_client, Action::AdminSettled, true, &order)
@@ -182,38 +183,18 @@ where
         return Ok(());
     }
 
-    // we check if there is a dispute
-    let dispute = find_dispute_by_order_id(pool, order.id).await;
-
-    if let Ok(mut d) = dispute {
-        let dispute_id = d.id;
-        let opened_at = d.created_at;
-        // we update the dispute
-        d.status = DisputeStatus::Settled.to_string();
-        d.update(pool)
-            .await
-            .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
-
-        // We create a tag to show status of the dispute
-        let tags = create_dispute_event_tags(
-            DisputeStatus::Settled.to_string(),
-            dispute_initiator,
-            opened_at,
-            ctx.settings().mostro.name.as_deref(),
-        );
-
-        // nip33 kind with dispute id as identifier (kind 38386 for disputes)
-        let event = new_dispute_event(my_keys, "", dispute_id.to_string(), tags)
-            .map_err(|e| MostroInternalErr(ServiceError::NostrError(e.to_string())))?;
-
-        // Print event dispute with update
-        tracing::info!("Dispute event to be published: {event:#?}");
-
-        let client = ctx.nostr_client();
-        if let Err(e) = client.send_event(&event).await {
-            error!("Failed to send dispute settlement event: {}", e);
-        }
-    }
+    // Close the dispute row and publish its resolution. Best effort by
+    // construction: the helper logs each failure instead of returning, which is
+    // what this position past the settle requires. A failed row write leaves
+    // the dispute open with nothing to close it later: #1086.
+    close_dispute_after_resolution(
+        ctx,
+        &order_updated,
+        DisputeStatus::Settled,
+        my_keys,
+        "admin settle",
+    )
+    .await;
 
     // Send message to event creator
     enqueue_order_msg(
@@ -307,6 +288,7 @@ mod handler_tests {
     use crate::app::context::test_utils::{test_settings, TestContextBuilder};
     use crate::lightning::LndConnector;
     use async_trait::async_trait;
+    use mostro_core::db::Crud;
     use sqlx::SqlitePool;
     use std::sync::Arc;
 

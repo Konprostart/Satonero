@@ -16,7 +16,7 @@ Core interactions with LND via `fedimint_tonic_lnd`.
 ## Outgoing Payments
 - `send_payment(invoice, amount, sender)`
   - Validates invoice amount or supplies `amt`.
-  - Caps max fee: 1% for amounts ≤1000 sats; `Settings::get_mostro().max_routing_fee` for larger amounts.
+  - Caps the routing fee at `routing_fee_cap_sats(amount)` = `max(min_routing_fee_sats, amount × max_routing_fee)` (both under `[mostro]`).
   - Streams router updates to caller.
 
 ## Node Status
@@ -78,11 +78,11 @@ Comprehensive validation supporting:
 
 Source: `src/lnurl.rs`
 
-Buyer- and operator-supplied Lightning Addresses and LNURL-pay strings are resolved over HTTP. Those URLs are attacker-influenced, so every GET goes through `lnurl_get`:
+Buyer- and operator-supplied Lightning Addresses and LNURL-pay strings are resolved over HTTPS. Those URLs are attacker-influenced, so every GET goes through `lnurl_get`:
 
 | Control | Behavior |
 |---------|----------|
-| Scheme | `http` / `https` only; userinfo rejected |
+| Scheme | `https` only, plus plain `http` for `.onion` hosts (LUD-01); clearnet `http` is refused, since anyone on the path could swap the callback's invoice and take the payout. Applies to the metadata URL and the callback, and an `http` LNURL is rejected when the buyer submits it. Userinfo rejected |
 | Host policy | Rejects link-local, CGNAT (`100.64.0.0/10`), NAT64 (`64:ff9b::/96`), multicast, unspecified, documentation ranges; loopback/RFC1918 forbidden in production (test-only allow guard for local mocks) |
 | DNS | Lookup capped (~2s); result pinned via reqwest `.resolve` (no rebinding) |
 | Redirects | Disabled (`Policy::none()`) |
@@ -171,14 +171,18 @@ if invoice.amount_milli_satoshis().is_none() {
 ```
 
 **Fee Limit Enforcement**:
+`fee_limit_sat` comes from `routing_fee_cap_sats(amount)`, the one place the
+cap is computed (bond payouts and the dev fee use it too):
+
 ```rust
-let max_fee = match amount.cmp(&1000) {
-    // For small amounts, use 1% but ensure minimum of 10 sats
-    Ordering::Less | Ordering::Equal => (amount as f64 * 0.01).max(10.0),
-    Ordering::Greater => amount as f64 * mostro_settings.max_routing_fee,
-};
-req.fee_limit_sat = max_fee as i64;
+let percentage = amount as f64 * settings.max_routing_fee;
+let cap = (percentage as i64).max(settings.min_routing_fee_sats);
 ```
+
+The floor (`min_routing_fee_sats`, default 20) covers the fixed base fee each
+hop charges, which a percentage of a small amount cannot. At the default 0.2%
+it sets the cap up to 10,000 sats; above that the percentage does. An operator
+who wants the plain percentage sets the floor to 0.
 
 **Timeout**: 60 seconds (`SendPaymentRequest::timeout_seconds`)
 
