@@ -57,6 +57,10 @@ pub async fn pay_new_invoice(
     Ok(())
 }
 
+/// How long the handler waits for the order lock `timeout_waiting_order`
+/// holds while it times the order out.
+const HANDLER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 pub async fn add_invoice_action(
     ctx: &AppContext,
     msg: Message,
@@ -65,19 +69,50 @@ pub async fn add_invoice_action(
 ) -> Result<(), MostroError> {
     let pool = ctx.pool();
     // Get order
+    let order = get_order(&msg, pool).await?;
+    // Check order kind
+    order.get_order_kind().map_err(MostroInternalErr)?;
+    // Only the buyer can add an invoice
+    if order.get_buyer_pubkey().map_err(MostroInternalErr)? != event.sender {
+        return Err(MostroCantDo(CantDoReason::InvalidPeer));
+    }
+    // Validated before taking the order lock: for a Lightning address or
+    // LNURL this is an outbound request to a host the buyer chooses, and the
+    // timeout job must not wait on it.
+    let buyer_invoice = validate_invoice(&msg, &order).await?;
+
+    // The waiting-state timeout job (`job_cancel_orders` /
+    // `timeout_waiting_order`) moves this same order out of
+    // `waiting-buyer-invoice` from its own task, canceling the escrow at
+    // LND before it persists. Hold the order lock from the re-read below
+    // until our write commits, so the two cannot interleave: either the
+    // timeout finished first and we see its result, or it waits and finds
+    // the order no longer waiting.
+    let _order_lock =
+        match tokio::time::timeout(HANDLER_LOCK_WAIT, ctx.order_locks().lock(order.id)).await {
+            Ok(guard) => guard,
+            Err(_) => {
+                // The timeout job holds an order only while timing it out,
+                // so the status the buyer is refused for is about to change
+                // (canceled, or back to the book). Should the job fail and
+                // leave it waiting, the buyer's retry goes through.
+                tracing::warn!(
+                    "add_invoice: order {} stayed locked by the timeout job for {:?}; refusing",
+                    order.id,
+                    HANDLER_LOCK_WAIT
+                );
+                return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
+            }
+        };
+
+    // Re-read under the lock: the snapshot above may predate the timeout.
     let mut order = get_order(&msg, pool).await?;
     // Check order status
     let ord_status = order.get_order_status().map_err(MostroInternalErr)?;
-    // Check order kind
-    order.get_order_kind().map_err(MostroInternalErr)?;
     // Get buyer pubkey
     let buyer_pubkey = order.get_buyer_pubkey().map_err(MostroInternalErr)?;
-    // Only the buyer can add an invoice
-    if buyer_pubkey != event.sender {
-        return Err(MostroCantDo(CantDoReason::InvalidPeer));
-    }
     // We save the invoice on db
-    order.buyer_invoice = validate_invoice(&msg, &order).await?;
+    order.buyer_invoice = buyer_invoice;
     // Buyer can add invoice orders with WaitingBuyerInvoice status
     match ord_status {
         Status::SettledHoldInvoice => {
