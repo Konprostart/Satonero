@@ -236,9 +236,6 @@ async fn handle_message_action_no_ln(
         Action::FiatSent => fiat_sent_action(ctx, msg, event, my_keys)
             .await
             .map_err(|e| e.into()),
-        Action::AddInvoice => add_invoice_action(ctx, msg, event, my_keys)
-            .await
-            .map_err(|e| e.into()),
         Action::AddBondInvoice => add_bond_invoice_action(ctx, msg, event, my_keys)
             .await
             .map_err(|e| e.into()),
@@ -314,6 +311,11 @@ async fn handle_message_action(
             .await
             .map_err(|e| e.into()),
         Action::AdminSettle => admin_settle_action(ctx, msg, event, my_keys, ln_client)
+            .await
+            .map_err(|e| e.into()),
+        // `add_invoice` checks the escrow is still held at LND before it
+        // activates a funded order, so it needs the Lightning client here.
+        Action::AddInvoice => add_invoice_action(ctx, msg, event, my_keys, ln_client)
             .await
             .map_err(|e| e.into()),
         _ => handle_message_action_no_ln(action, msg, event, my_keys, ctx).await,
@@ -2123,13 +2125,13 @@ mod tests {
             // Every arm of the no-LN router: against an empty database each
             // handler returns its own business error (or Ok for no-op paths).
             // The routing contract under test is "dispatch + propagate, never
-            // panic".
+            // panic". `AddInvoice` is not here: it moved to the LN router
+            // (`handle_message_action`) so it can check the escrow at LND.
             for action in [
                 Action::NewOrder,
                 Action::TakeSell,
                 Action::TakeBuy,
                 Action::FiatSent,
-                Action::AddInvoice,
                 Action::AddBondInvoice,
                 Action::Dispute,
                 Action::RateUser,
