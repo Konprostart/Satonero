@@ -50,7 +50,8 @@ fn buyer_payout_fee_cap_for_streak(
     streak: i64,
 ) -> i64 {
     let attempt = escalation_step(streak);
-    let cap = crate::lightning::routing_fee_cap_for_attempt(amount, &ctx.settings().mostro, attempt);
+    let cap =
+        crate::lightning::routing_fee_cap_for_attempt(amount, &ctx.settings().mostro, attempt);
     if attempt > 1 {
         info!(
             "Order {order_id}: payout after {streak} consecutive no-route failure(s); routing fee cap raised to {cap} sats"
@@ -1339,7 +1340,7 @@ async fn dispatch_payout(
             .unwrap_or(None)
             .unwrap_or(0);
         let fee_cap =
-            buyer_payout_fee_cap_for_streak(ctx, order.id, amount as i64, no_route_streak);
+            buyer_payout_fee_cap_for_streak(&ctx, order.id, amount as i64, no_route_streak);
         let watcher = {
             let ctx = ctx.clone();
             let payout_hash = payout_hash.clone();
@@ -1468,11 +1469,16 @@ async fn dispatch_payout(
                                             crate::lightning::reachability::PayoutLimits {
                                                 amount_sat: msg.payment.value_sat,
                                                 fee_cap_sat: fee_cap,
-                                                cltv_limit: crate::lightning::ceiling::CLTV_CEILING_REFUSAL
-                                                    .probe_ceiling(
+                                                cltv_limit:
+                                                    crate::lightning::ceiling::CLTV_CEILING_REFUSAL
+                                                        .probe_ceiling(
                                                         crate::lightning::payment_cltv_limit_blocks(
-                                                            ctx.settings().lightning.payment_cltv_limit,
-                                                            ctx.settings().lightning.max_final_cltv_expiry_delta,
+                                                            ctx.settings()
+                                                                .lightning
+                                                                .payment_cltv_limit,
+                                                            ctx.settings()
+                                                                .lightning
+                                                                .max_final_cltv_expiry_delta,
                                                         ),
                                                     ),
                                             },
@@ -1877,7 +1883,8 @@ async fn payment_success(
     // Memory only here; the time is persisted in the background, so the
     // database cannot delay or fail the buyer's notifications below.
     if let Some(at) = succeeded_at {
-        ctx.health_stats().record_payout_success(at, order_updated.id);
+        ctx.health_stats()
+            .record_payout_success(at, order_updated.id);
         ctx.health_stats()
             .persist_last_success_in_background(ctx.pool_arc());
     }
@@ -2128,7 +2135,7 @@ pub async fn reconcile_inflight_payout(
                 // an earlier attempt's on the same hash: it is neither counted
                 // again nor made to raise the next cap (#1167).
                 let this_attempt = match &lookup {
-                    Ok(Some(found)) if found.status == PaymentStatus::Failed => {
+                    Ok(Some(PaymentStatus::Failed)) => {
                         looked_up_failure_is_this_attempts(pool, order_id, failed_record_ns)
                             .await
                             .unwrap_or(true)
