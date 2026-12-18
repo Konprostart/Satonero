@@ -1371,6 +1371,57 @@ pub async fn find_failed_payment(pool: &SqlitePool) -> Result<Vec<Order>, Mostro
     Ok(order)
 }
 
+/// How many consecutive no-route failures the buyer payout of an order has
+/// had (`orders.payout_no_route_streak`), which decides the routing fee cap
+/// of its next attempt (#1163). `None` when the order does not exist.
+pub async fn payout_no_route_streak(
+    pool: &SqlitePool,
+    order_id: Uuid,
+) -> Result<Option<i64>, MostroError> {
+    sqlx::query_scalar::<_, i64>("SELECT payout_no_route_streak FROM orders WHERE id = ?")
+        .bind(order_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))
+}
+
+/// LND's record of the buyer payout failure last accounted for on an order
+/// (`orders.payout_failed_record_ns`, the record's `creation_time_ns`), or
+/// `None` when no release has seen one. A looked-up failure with this same
+/// value is not a new one. `Ok(None)` also when the order does not exist.
+pub async fn payout_failed_record_ns(
+    pool: &SqlitePool,
+    order_id: Uuid,
+) -> Result<Option<i64>, MostroError> {
+    sqlx::query_scalar::<_, Option<i64>>("SELECT payout_failed_record_ns FROM orders WHERE id = ?")
+        .bind(order_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))
+}
+
+/// Extend (`extends == true`, a counted no-route failure) or reset (`false`,
+/// any other counted failure) the buyer payout's consecutive no-route streak
+/// of `order_id` (#1163). The next payout's routing fee cap is escalation
+/// step `streak + 1` ([`crate::lightning::routing_fee_cap_for_attempt`]).
+pub async fn bump_payout_no_route_streak(
+    pool: &SqlitePool,
+    order_id: Uuid,
+    extends: bool,
+) -> Result<(), MostroError> {
+    sqlx::query(
+        "UPDATE orders SET payout_no_route_streak = CASE WHEN ?1 THEN \
+         payout_no_route_streak + 1 ELSE 0 END WHERE id = ?2",
+    )
+    .bind(extends)
+    .bind(order_id)
+    .execute(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    Ok(())
+}
+
 /// Atomically claim the buyer payout for `order_id` by persisting the payout
 /// invoice's `payment_hash` (and a claim timestamp), but only while no payout is
 /// already in flight and the order is still `settled-hold-invoice`. Returns

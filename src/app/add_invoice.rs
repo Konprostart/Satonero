@@ -27,7 +27,8 @@ pub async fn pay_new_invoice(
     msg: &Message,
 ) -> Result<(), MostroError> {
     let result = sqlx::query(
-        "UPDATE orders SET buyer_invoice = ?, payment_attempts = 0 \
+        "UPDATE orders SET buyer_invoice = ?, payment_attempts = 0, \
+                payout_no_route_streak = 0 \
          WHERE id = ? AND status = ? AND payout_payment_hash IS NULL",
     )
     .bind(&order.buyer_invoice)

@@ -1360,7 +1360,8 @@ mod tests {
              WHEN NEW.key = 'health_last_payout_success_at' \
              BEGIN SELECT RAISE(ABORT, 'injected'); END";
         sqlx::query(block).execute(&pool).await.unwrap();
-        ctx.health_stats().record_payout_success(NOW - 60);
+        ctx.health_stats()
+            .record_payout_success(NOW - 60, uuid::Uuid::new_v4());
         let mut publisher = Publisher::new(&ctx).await;
 
         let evaluation = publisher.evaluate(&ctx, NOW).await;
