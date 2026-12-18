@@ -31,6 +31,34 @@ use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tracing::{info, warn};
 
+/// Escalation step of the buyer payout routing fee cap for `no_route_streak`
+/// consecutive no-route failures (`0` → step `1`, the plain cap) (#1163).
+fn escalation_step(no_route_streak: i64) -> u32 {
+    u32::try_from(no_route_streak)
+        .unwrap_or(0)
+        .saturating_add(1)
+}
+
+/// Routing fee cap, in sats, for the next payout of `amount` sats to the
+/// buyer of `order_id`, after `streak` consecutive no-route failures
+/// ([`escalation_step`]). Bond payouts and the dev fee never escalate: they
+/// keep [`crate::lightning::routing_fee_cap_sats`].
+fn buyer_payout_fee_cap_for_streak(
+    ctx: &AppContext,
+    order_id: uuid::Uuid,
+    amount: i64,
+    streak: i64,
+) -> i64 {
+    let attempt = escalation_step(streak);
+    let cap = crate::lightning::routing_fee_cap_for_attempt(amount, &ctx.settings().mostro, attempt);
+    if attempt > 1 {
+        info!(
+            "Order {order_id}: payout after {streak} consecutive no-route failure(s); routing fee cap raised to {cap} sats"
+        );
+    }
+    cap
+}
+
 /// Cap on concurrently running payout send tasks. Since `do_payment` returns
 /// right after claiming, the scheduler retry loop can fan a backlog of N
 /// failed payouts into N background tasks; this semaphore makes the sends
@@ -1346,7 +1374,26 @@ async fn dispatch_payout(
                                         crate::app::health::stats::failure_reason_key(
                                             msg.payment.failure_reason,
                                         ),
+                                        crate::lightning::failure::failure_side(&msg.payment),
                                     );
+                                    // Only a genuine no-route failure raises the
+                                    // next cap; any other failure resets it
+                                    // (#1163/#1167).
+                                    let counts_toward_no_route =
+                                        crate::lightning::failure::PayoutFailure::from_payment(
+                                            &msg.payment,
+                                            crate::lightning::routing_fee_cap_sats(
+                                                msg.payment.value_sat,
+                                            ),
+                                        )
+                                        .class()
+                                            == crate::lightning::failure::FailureClass::NoRoute;
+                                    let _ = crate::db::bump_payout_no_route_streak(
+                                        ctx.pool(),
+                                        order.id,
+                                        counts_toward_no_route,
+                                    )
+                                    .await;
                                     check_failure_retries_or_log(
                                         &ctx,
                                         &order,
@@ -1364,9 +1411,23 @@ async fn dispatch_payout(
         };
         tokio::spawn(watcher);
 
+        // Routing fee cap for this attempt: raised after each consecutive
+        // no-route failure (#1163/#1167). The streak is read from the order at
+        // dispatch so a retry after a no-route failure gets a higher cap; a
+        // fresh order (streak 0) gets the plain `routing_fee_cap_sats`.
+        let no_route_streak = crate::db::payout_no_route_streak(ctx.pool(), order_id)
+            .await
+            .unwrap_or(None)
+            .unwrap_or(0);
+        let fee_cap = buyer_payout_fee_cap_for_streak(ctx, order_id, amount as i64, no_route_streak);
         let send_outcome = timeout(
             PAYOUT_SEND_PAYMENT_TIMEOUT,
-            ln_client_payment.send_payment(&payment_request, amount as i64, tx),
+            ln_client_payment.send_payment_with_fee_cap(
+                &payment_request,
+                amount as i64,
+                fee_cap,
+                tx,
+            ),
         )
         .await;
 
@@ -1431,7 +1492,18 @@ async fn dispatch_payout(
                             at,
                             order.id,
                             crate::app::health::stats::failure_reason_key(failed.failure_reason),
+                            failed.failure_side,
                         );
+                        // Only a no-route failure raises the next cap (#1163/#1167).
+                        let count_toward_no_route = failed.failure_reason
+                            == fedimint_tonic_lnd::lnrpc::PaymentFailureReason::FailureReasonNoRoute
+                                as i32;
+                        let _ = crate::db::bump_payout_no_route_streak(
+                            ctx.pool(),
+                            order.id,
+                            count_toward_no_route,
+                        )
+                        .await;
                     }
                     check_failure_retries_or_log(&ctx, &order, request_id, Some(send_started_at))
                         .await;
@@ -1715,7 +1787,7 @@ async fn payment_success(
     // Memory only here; the time is persisted in the background, so the
     // database cannot delay or fail the buyer's notifications below.
     if let Some(at) = succeeded_at {
-        ctx.health_stats().record_payout_success(at);
+        ctx.health_stats().record_payout_success(at, order_updated.id);
         ctx.health_stats()
             .persist_last_success_in_background(ctx.pool_arc());
     }
@@ -1828,6 +1900,10 @@ pub async fn reconcile_inflight_payout(
     let failure_reason = match &lookup {
         Ok(Some(found)) => found.failure_reason,
         _ => 0,
+    };
+    let failure_side = match &lookup {
+        Ok(Some(found)) => found.failure_side,
+        _ => crate::lightning::failure::PayoutSide::Node,
     };
     let resolved_at = match &lookup {
         Ok(Some(found)) => found.resolved_at,
@@ -1962,7 +2038,18 @@ pub async fn reconcile_inflight_payout(
                         at,
                         order_id,
                         crate::app::health::stats::failure_reason_key(failure_reason),
+                        failure_side,
                     );
+                    // Only a no-route failure raises the next cap (#1163/#1167).
+                    let count_toward_no_route = failure_reason
+                        == fedimint_tonic_lnd::lnrpc::PaymentFailureReason::FailureReasonNoRoute
+                            as i32;
+                    let _ = crate::db::bump_payout_no_route_streak(
+                        pool,
+                        order_id,
+                        count_toward_no_route,
+                    )
+                    .await;
                 }
                 if let Some(order) = pre {
                     // The claim is stamped before the send, so it bounds it.
@@ -4073,6 +4160,8 @@ mod tests {
                             PaymentStatus::Failed => STUB_FAILURE_REASON,
                             _ => 0,
                         },
+                        failure_side: crate::lightning::failure::PayoutSide::Node,
+                        htlc_in_flight: false,
                     }))
                 }
             })

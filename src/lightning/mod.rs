@@ -1,6 +1,8 @@
+pub mod ceiling;
 pub mod failure;
 pub mod invoice;
 pub mod paid;
+pub mod reachability;
 
 use crate::config::settings::Settings;
 use crate::lightning::invoice::decode_invoice;
@@ -94,6 +96,23 @@ pub struct InflightPayments {
     pub total: u32,
     /// Those whose route ends at the destination being gated.
     pub to_destination: u32,
+    /// Among `to_destination`, those LND reports with an HTLC in flight past
+    /// our node ([`failure::htlc_in_flight`]): held by the destination or
+    /// its LSP, not by us (#1168). Reservations booked in this process are
+    /// never counted here.
+    pub held_to_destination: u32,
+}
+
+impl InflightPayments {
+    /// Whether a payout the per-destination cap holds back is waiting on
+    /// the payee (#1168, protocol condition 4): the payouts already in
+    /// flight to that destination reach the cap by themselves, every one of
+    /// them past our node. Payments LND has not sent an HTLC for yet, and
+    /// slots booked in this process, are still in our hands, so they do not
+    /// count here.
+    pub fn held_by_payee(&self, caps: PayoutCaps) -> bool {
+        caps.per_destination != 0 && self.held_to_destination >= caps.per_destination
+    }
 }
 
 /// Which ceiling holds a payout back, when one does.
@@ -196,6 +215,9 @@ impl PayoutReservations {
                     .copied()
                     .unwrap_or_default(),
             ),
+            // Reservations booked here are still in our hands, so they never
+            // count as held by the payee (#1168).
+            held_to_destination: inflight.held_to_destination,
         }
     }
 
@@ -406,8 +428,64 @@ pub fn routing_fee_cap_sats(amount: i64) -> i64 {
 
 /// [`routing_fee_cap_sats`] for explicit settings, so tests can vary them.
 fn routing_fee_cap_for(amount: i64, settings: &crate::config::MostroSettings) -> i64 {
-    let percentage = amount as f64 * settings.max_routing_fee;
-    (percentage as i64).max(settings.min_routing_fee_sats)
+    routing_fee_cap_for_attempt(amount, settings, 1)
+}
+
+/// Routing-fee cap (in sats) for escalation step `attempt` (1-based) of a
+/// payment of `amount` sats; step 1 (or 0) is [`routing_fee_cap_sats`].
+///
+/// A buyer payout sent after `n` consecutive no-route failures is step
+/// `n + 1` (#1163). From step 2 both parts of the cap grow by the same
+/// factor, bounded so that the percentage part never exceeds
+/// `max_routing_fee_on_retry`:
+///
+/// ```text
+/// factor = min(m^(k-1), max_routing_fee_on_retry / max_routing_fee)
+/// cap_k  = max(min_routing_fee_sats × factor, amount × max_routing_fee × factor)
+/// ```
+///
+/// The bound applies to the floor too: with the defaults the factor tops out
+/// at 2.5 (0.5% / 0.2%), so a 1,000-sat payout goes 20, 30, 45, 50, 50… and
+/// never more, however many attempts `payment_attempts` allows. The factor
+/// never drops below 1: a ceiling below `max_routing_fee` (a node on
+/// `max_routing_fee = 0.01` that never set it) turns escalation off instead
+/// of lowering the cap.
+///
+/// With `max_routing_fee = 0` there is no percentage part to escalate, and
+/// the ratio above is undefined. The floor then grows by `m^(k-1)` up to
+/// `amount × max_routing_fee_on_retry`, and never below its first value: the
+/// same ceiling, as a share of the amount, that bounds the percentage part
+/// otherwise. A floor already above that share does not escalate.
+pub(crate) fn routing_fee_cap_for_attempt(
+    amount: i64,
+    settings: &crate::config::MostroSettings,
+    attempt: u32,
+) -> i64 {
+    let steps = i32::try_from(attempt.saturating_sub(1)).unwrap_or(i32::MAX);
+    let growth = settings.routing_fee_retry_multiplier.powi(steps);
+    let floor = settings.min_routing_fee_sats as f64;
+    if settings.max_routing_fee > 0.0 {
+        let bound = settings.max_routing_fee_on_retry / settings.max_routing_fee;
+        let factor = growth.min(bound).max(1.0);
+        // Once the ceiling binds, apply it directly: `rate × (ceiling / rate)`
+        // can land just below the ceiling in binary64, and the truncation to
+        // whole sats would then exclude a route that costs exactly that much.
+        let rate = if bound > 1.0 && growth >= bound {
+            settings.max_routing_fee_on_retry
+        } else {
+            settings.max_routing_fee * factor
+        };
+        let percentage = amount as f64 * rate;
+        (percentage as i64).max((floor * factor) as i64)
+    } else {
+        // Nothing to escalate. Also keeps `0 × growth` from becoming NaN once
+        // the growth overflows, which `f64::min` would turn into the ceiling.
+        if settings.min_routing_fee_sats == 0 {
+            return 0;
+        }
+        let ceiling = amount as f64 * settings.max_routing_fee_on_retry;
+        ((floor * growth).min(ceiling) as i64).max(settings.min_routing_fee_sats)
+    }
 }
 
 /// Length in bytes of a Lightning payment preimage and of the payment
@@ -688,6 +766,27 @@ impl LndConnector {
         amount: i64,
         listener: Sender<PaymentMessage>,
     ) -> Result<(), MostroError> {
+        self.send_payment_with_fee_cap(
+            payment_request,
+            amount,
+            routing_fee_cap_sats(amount),
+            listener,
+        )
+        .await
+    }
+
+    /// [`LndConnector::send_payment`] with an explicit routing fee cap in
+    /// sats, for a buyer payout retried with a raised cap
+    /// ([`routing_fee_cap_for_attempt`], reached through the buyer payout
+    /// dispatch in `src/app/release.rs`). The caller logs the same value
+    /// it passes here, so the failure line shows the cap LND enforced.
+    pub async fn send_payment_with_fee_cap(
+        &mut self,
+        payment_request: &str,
+        amount: i64,
+        max_fee: i64,
+        listener: Sender<PaymentMessage>,
+    ) -> Result<(), MostroError> {
         let invoice = decode_invoice(payment_request)?;
         // The BOLT11 payment hash — the key LND indexes payments by. NOT
         // `signable_hash()`, which is the invoice's signature digest and is
@@ -695,11 +794,6 @@ impl LndConnector {
         let payment_hash_ref: &[u8] = invoice.payment_hash().as_ref();
         let payment_hash = payment_hash_ref.to_vec();
         let hash = bytes_to_string(&payment_hash);
-
-        // We need to set a max fee amount. `routing_fee_cap_sats` is the
-        // single source of truth so the value persisted for operator
-        // debugging always matches what LND actually enforces.
-        let max_fee = routing_fee_cap_sats(amount);
 
         // Duplicate-dispatch guard: refuse to send only when LND reports this
         // hash as already in flight or settled. A Failed/Unknown/absent record
@@ -889,6 +983,7 @@ impl LndConnector {
 
         let mut total: u32 = 0;
         let mut to_destination: u32 = 0;
+        let mut held_to_destination: u32 = 0;
         for payment in response.into_inner().payments {
             // `Initiated` payments are about to dispatch HTLCs; count them
             // toward the slot ceiling so the gate cannot be raced.
@@ -906,12 +1001,18 @@ impl LndConnector {
             // guessing would be worse than leaving it out.
             if Self::payment_destination(&payment) == Some(destination) {
                 to_destination = to_destination.saturating_add(1);
+                // Held by the destination (or its LSP), past our node: an
+                // HTLC already left the node (#1168).
+                if failure::htlc_in_flight(&payment) {
+                    held_to_destination = held_to_destination.saturating_add(1);
+                }
             }
         }
 
         Ok(InflightPayments {
             total,
             to_destination,
+            held_to_destination,
         })
     }
 
@@ -981,6 +1082,8 @@ impl LndConnector {
                     resolved_at: payment_resolved_at(&payment),
                     failure_reason: payment.failure_reason,
                     fee_sat: paid::paid_fee_sats(&payment),
+                    failure_side: failure::failure_side(&payment),
+                    htlc_in_flight: failure::htlc_in_flight(&payment),
                 }))
             }
             Ok(None) => Ok(None),
@@ -1037,6 +1140,22 @@ impl LndConnector {
                 e
             )))),
         }
+    }
+
+    /// Whether the node finds a route to `target` (the payee's LSP, probed by
+    /// [`reachability`] after a payout's `no_route` failure), using the same
+    /// amount, fee limit and timelock the payout would get.
+    pub async fn has_route_to(
+        &mut self,
+        target: &reachability::ProbeTarget,
+    ) -> Result<bool, MostroError> {
+        let response = self
+            .client
+            .lightning()
+            .query_routes(query_routes_request(target))
+            .await
+            .map_err(|e| MostroInternalErr(ServiceError::LnNodeError(e.to_string())))?;
+        Ok(!response.into_inner().routes.is_empty())
     }
 
     /// Liquidity and pending HTLCs over the node's channels, for the health
@@ -1127,6 +1246,33 @@ pub struct PaymentLookup {
     /// The routing fee LND reports, in whole sats rounded up
     /// ([`paid::paid_fee_sats`]). Only meaningful for a `Succeeded` payment.
     pub fee_sat: i64,
+    /// Which side the failed payment's last attempt is stuck on
+    /// ([`failure::failure_side`]).
+    pub failure_side: failure::PayoutSide,
+    /// Whether the payment is in flight with an HTLC that already left our
+    /// node ([`failure::htlc_in_flight`]).
+    pub htlc_in_flight: bool,
+}
+
+/// The `QueryRoutes` request for a payout's `no_route` probe: the same
+/// amount, fee limit and timelock the payout would get, toward the target's
+/// LSP ([`reachability::ProbeTarget`]).
+fn query_routes_request(
+    target: &reachability::ProbeTarget,
+) -> fedimint_tonic_lnd::lnrpc::QueryRoutesRequest {
+    fedimint_tonic_lnd::lnrpc::QueryRoutesRequest {
+        pub_key: target.lsp.clone(),
+        amt_msat: target.amount_msat,
+        fee_limit: Some(fedimint_tonic_lnd::lnrpc::FeeLimit {
+            limit: Some(fedimint_tonic_lnd::lnrpc::fee_limit::Limit::FixedMsat(
+                target.fee_limit_msat,
+            )),
+        }),
+        final_cltv_delta: target.final_cltv_delta,
+        cltv_limit: target.cltv_limit,
+        use_mission_control: true,
+        ..Default::default()
+    }
 }
 
 /// When `payment` reached its final state, from LND's record: for a success
@@ -1252,6 +1398,7 @@ mod tests {
         InflightPayments {
             total,
             to_destination,
+            held_to_destination: 0,
         }
     }
 
