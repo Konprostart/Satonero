@@ -222,19 +222,34 @@ async fn heartbeat_payout_claim(
 /// `attempt_started_at` is when the failed payment was sent (or claimed),
 /// when known: a failure that arrives after LND recovered is still not
 /// counted if payments were deferred at any moment since then.
+/// Whether the failed payout of an order was our own node's fault (it could
+/// not pay: LND not synced to chain or not reachable), so the failure must be
+/// deferred rather than counted as a payment attempt (#1063).
+///
+/// `attempt_started_at` is the unix time the payout was sent, when known: a
+/// failure that arrives after LND recovered is still not counted if payments
+/// were deferred at any moment since then. `None` asks whether payments are
+/// deferred now.
+///
+/// The caller uses this to keep the deferral out of the payout failure write
+/// too: a deferred failure must not raise the no-route streak or record the
+/// failure record as accounted for (#1163/#1167).
+fn payout_failure_is_ours(ctx: &AppContext, attempt_started_at: Option<i64>) -> bool {
+    let now = chrono::Utc::now().timestamp();
+    let snapshot = ctx.lnd_sync().snapshot();
+    match attempt_started_at {
+        Some(started_at) => snapshot.deferred_since(started_at, now),
+        None => snapshot.defers_outgoing_payments(now),
+    }
+}
+
 async fn check_failure_retries_or_log(
     ctx: &AppContext,
     order: &Order,
     request_id: Option<u64>,
     attempt_started_at: Option<i64>,
 ) {
-    let now = chrono::Utc::now().timestamp();
-    let snapshot = ctx.lnd_sync().snapshot();
-    let ours = match attempt_started_at {
-        Some(started_at) => snapshot.deferred_since(started_at, now),
-        None => snapshot.defers_outgoing_payments(now),
-    };
-    if ours {
+    if payout_failure_is_ours(ctx, attempt_started_at) {
         warn!(
             "Order id {}: payout failed while LND is not synced to chain or not reachable; \
              not counting it as a payment attempt",
@@ -1412,11 +1427,40 @@ async fn dispatch_payout(
                                 // stale watcher never pollutes a newer payout's
                                 // retry state or notifies against it — even when
                                 // the retry reused the same invoice/hash.
+                                //
+                                // The failure's streak and record identity go in
+                                // the same guarded write (#1163/#1167), so they
+                                // stay under the claim CAS. A payout that failed
+                                // while our own node could not pay (deferral) is
+                                // not a payment attempt: leave the streak and the
+                                // accounted record untouched.
+                                let deferred = payout_failure_is_ours(&ctx, Some(send_started_at));
+                                let counts_toward_no_route = !deferred
+                                    && crate::lightning::failure::PayoutFailure::from_payment(
+                                        &msg.payment,
+                                        crate::lightning::routing_fee_cap_sats(
+                                            msg.payment.value_sat,
+                                        ),
+                                    )
+                                    .class()
+                                        == crate::lightning::failure::FailureClass::NoRoute;
+                                let extends = if deferred {
+                                    None
+                                } else {
+                                    Some(counts_toward_no_route)
+                                };
+                                let failed_record_ns = if deferred {
+                                    None
+                                } else {
+                                    crate::lightning::payment_record_created_ns(&msg.payment)
+                                };
                                 if crate::db::fail_order_payout(
                                     ctx.pool(),
                                     order.id,
                                     &payout_hash,
                                     Some(payout_claimed_at),
+                                    extends,
+                                    failed_record_ns,
                                 )
                                 .await
                                 .unwrap_or(false)
@@ -1433,24 +1477,6 @@ async fn dispatch_payout(
                                         ),
                                         side,
                                     );
-                                    // Only a genuine no-route failure raises the
-                                    // next cap; any other failure resets it
-                                    // (#1163/#1167).
-                                    let counts_toward_no_route =
-                                        crate::lightning::failure::PayoutFailure::from_payment(
-                                            &msg.payment,
-                                            crate::lightning::routing_fee_cap_sats(
-                                                msg.payment.value_sat,
-                                            ),
-                                        )
-                                        .class()
-                                            == crate::lightning::failure::FailureClass::NoRoute;
-                                    let _ = crate::db::bump_payout_no_route_streak(
-                                        ctx.pool(),
-                                        order.id,
-                                        counts_toward_no_route,
-                                    )
-                                    .await;
                                     // No route before any HTLC went out: probe the
                                     // invoice's route hints off this path, in case
                                     // only the payee's last channel is missing
@@ -1554,11 +1580,49 @@ async fn dispatch_payout(
                     "Order Id {}: payout dispatch failed ({cause}); re-arming retry for hash {}",
                     order.id, payout_hash
                 );
+                // The failure's streak and record identity go in the same
+                // guarded write (#1163/#1167); a deferred (our own node
+                // could not pay) failure is not a payment attempt and leaves
+                // both untouched. A failed record already accounted for is an
+                // earlier attempt's on the same hash: it must not raise the
+                // next cap either (#1167).
+                let deferred = payout_failure_is_ours(&ctx, Some(send_started_at));
+                let failed = failed_lookup
+                    .filter(|failed| failed.resolved_at.is_some())
+                    .map(|failed| (failed, failed.record_created_ns));
+                let accounted = match failed {
+                    Some((_, record_ns)) => {
+                        looked_up_failure_is_this_attempts(ctx.pool(), order.id, record_ns)
+                            .await
+                            .unwrap_or(true)
+                    }
+                    _ => false,
+                };
+                let extends = if deferred || !accounted {
+                    // A deferred failure, or no fresh failed record: leave the
+                    // streak as it is.
+                    None
+                } else {
+                    Some(
+                        failed.is_some_and(|(f, _)| {
+                            f.failure_reason
+                                == fedimint_tonic_lnd::lnrpc::PaymentFailureReason::FailureReasonNoRoute
+                                    as i32
+                        }),
+                    )
+                };
+                let failed_record_ns = if deferred {
+                    None
+                } else {
+                    failed.and_then(|(_, record_ns)| record_ns)
+                };
                 if crate::db::fail_order_payout(
                     ctx.pool(),
                     order.id,
                     &payout_hash,
                     Some(payout_claimed_at),
+                    extends,
+                    failed_record_ns,
                 )
                 .await
                 .unwrap_or(false)
@@ -1569,17 +1633,7 @@ async fn dispatch_payout(
                     if let Some((failed, at)) =
                         failed_lookup.and_then(|failed| failed.resolved_at.map(|at| (failed, at)))
                     {
-                        // A failed record already accounted for is an earlier
-                        // attempt's on the same hash: do not count it again
-                        // nor raise the cap for it (#1167).
-                        let this_attempt = looked_up_failure_is_this_attempts(
-                            ctx.pool(),
-                            order.id,
-                            failed.record_created_ns,
-                        )
-                        .await
-                        .unwrap_or(true);
-                        if this_attempt {
+                        if accounted && !deferred {
                             ctx.health_stats().record_payout_failure(
                                 at,
                                 order.id,
@@ -1588,17 +1642,6 @@ async fn dispatch_payout(
                                 ),
                                 failed.failure_side,
                             );
-                            // Only a no-route failure raises the next cap
-                            // (#1163/#1167).
-                            let count_toward_no_route = failed.failure_reason
-                                == fedimint_tonic_lnd::lnrpc::PaymentFailureReason::FailureReasonNoRoute
-                                    as i32;
-                            let _ = crate::db::bump_payout_no_route_streak(
-                                ctx.pool(),
-                                order.id,
-                                count_toward_no_route,
-                            )
-                            .await;
                         }
                     }
                     check_failure_retries_or_log(&ctx, &order, request_id, Some(send_started_at))
@@ -1721,9 +1764,15 @@ async fn defer_after_wait(
         "Order {order_id}: LND stopped being synced or reachable while this payout waited; \
          deferring hash {payout_hash}"
     );
-    if let Err(e) =
-        crate::db::fail_order_payout(ctx.pool(), order_id, payout_hash, Some(payout_claimed_at))
-            .await
+    if let Err(e) = crate::db::fail_order_payout(
+        ctx.pool(),
+        order_id,
+        payout_hash,
+        Some(payout_claimed_at),
+        None,
+        None,
+    )
+    .await
     {
         warn!("Order {order_id}: could not release the deferred payout claim ({e}); reconciliation will");
     }
@@ -1985,7 +2034,8 @@ pub async fn reconcile_inflight_payout(
         Ok(bytes) if bytes.len() == 32 => bytes,
         _ => {
             warn!("Order {order_id}: malformed payout_payment_hash; clearing and re-arming retry");
-            crate::db::fail_order_payout(pool, order_id, payout_payment_hash, claim_token).await?;
+            crate::db::fail_order_payout(pool, order_id, payout_payment_hash, claim_token, None, None)
+                .await?;
             return Ok(());
         }
     };
@@ -2121,48 +2171,69 @@ pub async fn reconcile_inflight_payout(
             // subsequent failure (no first-failure notice / attempt bump). This
             // mirrors the in-process watcher, which passes its pre-failure copy.
             let pre = Order::by_id(pool, order_id).await.ok().flatten();
+            // Only a payment LND reports as Failed reached a final state (an
+            // unknown or missing record is not an attempt). A failed record
+            // already accounted for is an earlier attempt's on the same hash:
+            // it is neither counted again nor made to raise the next cap
+            // (#1167).
+            let this_attempt = match &lookup {
+                Ok(Some(PaymentStatus::Failed)) => {
+                    looked_up_failure_is_this_attempts(pool, order_id, failed_record_ns)
+                        .await
+                        .unwrap_or(true)
+                }
+                _ => false,
+            };
+            // A reconciled failure that happened while our own node could not
+            // pay is deferred, not a payment attempt (#1063): no streak change
+            // and no accounted record. `resolved_at` is when LND resolved the
+            // attempt (a real timestamp) — NOT `claim_token`, which is a claim
+            // sequence, not a time. With no resolution time, ask whether
+            // payments are deferred now.
+            let deferred = payout_failure_is_ours(ctx, resolved_at);
+            let extends = if deferred || !this_attempt {
+                None
+            } else {
+                Some(
+                    failure_reason
+                        == fedimint_tonic_lnd::lnrpc::PaymentFailureReason::FailureReasonNoRoute
+                            as i32,
+                )
+            };
+            let failed_record_ns = if deferred {
+                None
+            } else {
+                failed_record_ns
+            };
             // Re-arm retry, and — only if we still owned this claim — run the
             // same failure bookkeeping the in-process watcher does, so a payout
             // that resolves only through reconciliation (watcher lost across a
             // restart) still advances payment_attempts and notifies the buyer.
-            if crate::db::fail_order_payout(pool, order_id, payout_payment_hash, claim_token)
-                .await?
+            if crate::db::fail_order_payout(
+                pool,
+                order_id,
+                payout_payment_hash,
+                claim_token,
+                extends,
+                failed_record_ns,
+            )
+            .await?
             {
-                // Only a payment LND reports as Failed reached a final state
-                // (an unknown or missing record is not an attempt), and it is
-                // counted once, by whoever wins the guarded re-arm, at the
-                // time LND failed it. A failed record already accounted for is
-                // an earlier attempt's on the same hash: it is neither counted
-                // again nor made to raise the next cap (#1167).
-                let this_attempt = match &lookup {
-                    Ok(Some(PaymentStatus::Failed)) => {
-                        looked_up_failure_is_this_attempts(pool, order_id, failed_record_ns)
-                            .await
-                            .unwrap_or(true)
-                    }
-                    _ => false,
-                };
+                // Counted once, by whoever wins the guarded re-arm, at the
+                // time LND failed it.
                 if let Some(at) = resolved_at.filter(|_| this_attempt) {
-                    ctx.health_stats().record_payout_failure(
-                        at,
-                        order_id,
-                        crate::app::health::stats::failure_reason_key(failure_reason),
-                        failure_side,
-                    );
-                    // Only a no-route failure raises the next cap (#1163/#1167).
-                    let count_toward_no_route = failure_reason
-                        == fedimint_tonic_lnd::lnrpc::PaymentFailureReason::FailureReasonNoRoute
-                            as i32;
-                    let _ = crate::db::bump_payout_no_route_streak(
-                        pool,
-                        order_id,
-                        count_toward_no_route,
-                    )
-                    .await;
+                    if !deferred {
+                        ctx.health_stats().record_payout_failure(
+                            at,
+                            order_id,
+                            crate::app::health::stats::failure_reason_key(failure_reason),
+                            failure_side,
+                        );
+                    }
                 }
                 if let Some(order) = pre {
                     // The claim is stamped before the send, so it bounds it.
-                    check_failure_retries_or_log(ctx, &order, None, claim_token).await;
+                    check_failure_retries_or_log(ctx, &order, None, resolved_at).await;
                 }
             }
         }
@@ -2559,6 +2630,94 @@ mod tests {
         assert!(queued_actions_for(order.id)
             .await
             .contains(&Action::PaymentFailed));
+    }
+
+    /// A payout that failed while our own node could not pay (LND unsynced) is
+    /// deferred, never a payment attempt: the failure write must not raise the
+    /// no-route streak or record the failure record as accounted for (#1163/#1167).
+    #[tokio::test]
+    async fn a_deferred_payout_failure_leaves_the_streak_and_record_untouched() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool).with_lnd_sync(lnd_unsynced_for(120));
+
+        // Deferral holds at the moment of the failure: `payout_failure_is_ours`
+        // with no known attempt start asks whether payments are deferred now.
+        assert!(payout_failure_is_ours(&ctx, None));
+
+        // A deferred failure goes through the same guarded write, with both
+        // fields left as `None` — the streak and the accounted record stay put.
+        let order = settled_order(Keys::generate().public_key(), Keys::generate().public_key())
+            .create(&pool)
+            .await
+            .unwrap();
+        let hash = "e".repeat(64);
+        let token = crate::db::claim_order_payout(&pool, order.id, &hash)
+            .await
+            .unwrap();
+        assert!(crate::db::fail_order_payout(&pool, order.id, &hash, token, None, None)
+            .await
+            .unwrap());
+
+        assert_eq!(
+            crate::db::payout_no_route_streak(&pool, order.id)
+                .await
+                .unwrap(),
+            Some(0),
+            "a deferred failure must not raise the cap streak"
+        );
+        assert_eq!(
+            crate::db::payout_failed_record_ns(&pool, order.id)
+                .await
+                .unwrap(),
+            None,
+            "a deferred failure must not record a failed record"
+        );
+    }
+
+    /// A counted no-route failure (LND synced) bumps the streak and stores the
+    /// failed record identity in the same write as the claim release.
+    #[tokio::test]
+    async fn a_counted_no_route_failure_bumps_the_streak_and_records_the_failure() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool).with_lnd_sync(lnd_unsynced_for(10));
+        assert!(
+            !payout_failure_is_ours(&ctx, None),
+            "10s unsynced is not a deferral"
+        );
+
+        let order = settled_order(Keys::generate().public_key(), Keys::generate().public_key())
+            .create(&pool)
+            .await
+            .unwrap();
+        let hash = "f".repeat(64);
+        let token = crate::db::claim_order_payout(&pool, order.id, &hash)
+            .await
+            .unwrap();
+        assert!(crate::db::fail_order_payout(
+            &pool,
+            order.id,
+            &hash,
+            token,
+            Some(true),
+            Some(777)
+        )
+        .await
+        .unwrap());
+
+        assert_eq!(
+            crate::db::payout_no_route_streak(&pool, order.id)
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            crate::db::payout_failed_record_ns(&pool, order.id)
+                .await
+                .unwrap(),
+            Some(777)
+        );
     }
 
     #[tokio::test]
