@@ -1401,27 +1401,6 @@ pub async fn payout_failed_record_ns(
         .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))
 }
 
-/// Extend (`extends == true`, a counted no-route failure) or reset (`false`,
-/// any other counted failure) the buyer payout's consecutive no-route streak
-/// of `order_id` (#1163). The next payout's routing fee cap is escalation
-/// step `streak + 1` ([`crate::lightning::routing_fee_cap_for_attempt`]).
-pub async fn bump_payout_no_route_streak(
-    pool: &SqlitePool,
-    order_id: Uuid,
-    extends: bool,
-) -> Result<(), MostroError> {
-    sqlx::query(
-        "UPDATE orders SET payout_no_route_streak = CASE WHEN ?1 THEN \
-         payout_no_route_streak + 1 ELSE 0 END WHERE id = ?2",
-    )
-    .bind(extends)
-    .bind(order_id)
-    .execute(pool)
-    .await
-    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
-    Ok(())
-}
-
 /// Atomically claim the buyer payout for `order_id` by persisting the payout
 /// invoice's `payment_hash` (and a claim timestamp), but only while no payout is
 /// already in flight and the order is still `settled-hold-invoice`. Returns
@@ -1638,20 +1617,41 @@ pub async fn clear_order_payout(
 /// [`clear_order_payout`]: a stale caller must not re-arm retry against a newer
 /// in-flight claim. Returns `true` when this caller still owned the claim, so
 /// failure bookkeeping and buyer notifications can be gated on ownership.
+///
+/// Everything a counted failure records goes in this same guarded write
+/// (#1163/#1167): the no-route streak (`extends_no_route_streak`) and LND's
+/// identity of the failure record last accounted for (`failed_record_ns`).
+/// Writing them here, not in a later unguarded UPDATE, keeps them under the
+/// claim CAS: a caller whose claim was re-armed cannot move either.
+///
+/// - `extends_no_route_streak: None` leaves the streak untouched — the failure
+///   was not counted (LND could not pay, the payout was deferred). `Some(true)`
+///   bumps it (a counted no-route failure); `Some(false)` resets it to 0.
+/// - `failed_record_ns: None` leaves the stored record identity as it is
+///   (COALESCE): a lookup with no LND record must not erase an earlier one.
 pub async fn fail_order_payout(
     pool: &SqlitePool,
     order_id: Uuid,
     payment_hash: &str,
     claimed_at: Option<i64>,
+    extends_no_route_streak: Option<bool>,
+    failed_record_ns: Option<i64>,
 ) -> Result<bool, MostroError> {
     let result = sqlx::query(
         "UPDATE orders SET payout_payment_hash = NULL, payout_claimed_at = NULL, \
-                failed_payment = true \
+                failed_payment = true, \
+                payout_no_route_streak = CASE \
+                    WHEN ?4 IS NULL THEN payout_no_route_streak \
+                    WHEN ?4 THEN payout_no_route_streak + 1 \
+                    ELSE 0 END, \
+                payout_failed_record_ns = COALESCE(?5, payout_failed_record_ns) \
          WHERE id = ?1 AND payout_payment_hash = ?2 AND payout_claim_seq IS ?3",
     )
     .bind(order_id)
     .bind(payment_hash)
     .bind(claimed_at)
+    .bind(extends_no_route_streak)
+    .bind(failed_record_ns)
     .execute(pool)
     .await
     .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
@@ -5147,7 +5147,7 @@ mod tests {
             "clear with the stale token must lose"
         );
         assert!(
-            !super::fail_order_payout(&pool, id, &hash, Some(old_token))
+            !super::fail_order_payout(&pool, id, &hash, Some(old_token), None, None)
                 .await
                 .unwrap(),
             "fail with the stale token must lose"
@@ -5189,9 +5189,11 @@ mod tests {
 
         // Release and re-claim in the same second: the token of the released
         // claim must not work against the fresh claim.
-        assert!(super::fail_order_payout(&pool, id, &hash, Some(second))
-            .await
-            .unwrap());
+        assert!(
+            super::fail_order_payout(&pool, id, &hash, Some(second), None, None)
+                .await
+                .unwrap()
+        );
         let re_claimed = super::claim_order_payout(&pool, id, &hash)
             .await
             .unwrap()
@@ -5558,7 +5560,7 @@ mod tests {
         insert_settled_order(&pool, id, "settled-hold-invoice").await;
         let claimed_at = super::claim_order_payout(&pool, id, &hash).await.unwrap();
 
-        let owned = super::fail_order_payout(&pool, id, &hash, claimed_at)
+        let owned = super::fail_order_payout(&pool, id, &hash, claimed_at, None, None)
             .await
             .unwrap();
         assert!(owned, "failing an owned claim must report ownership");
@@ -5573,6 +5575,150 @@ mod tests {
         // Now that the marker is clear, the order is retry-eligible again.
         let matching = super::find_failed_payment(&pool).await.unwrap();
         assert_eq!(matching.len(), 1);
+    }
+
+    /// `fail_order_payout` records the no-route streak and LND's failed-record
+    /// identity in the same guarded write that releases the claim (#1163/#1167),
+    /// so both stay under the claim CAS.
+    #[tokio::test]
+    async fn test_fail_order_payout_records_streak_and_record_ns_atomically() {
+        let pool = setup_orders_db().await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        let hash = "a".repeat(64);
+        insert_settled_order(&pool, id, "settled-hold-invoice").await;
+        let claimed_at = super::claim_order_payout(&pool, id, &hash).await.unwrap();
+
+        let owned =
+            super::fail_order_payout(&pool, id, &hash, claimed_at, Some(true), Some(123_456_789))
+                .await
+                .unwrap();
+        assert!(owned, "failing an owned claim must report ownership");
+
+        assert!(payout_hash_of(&pool, id).await.is_none());
+        assert_eq!(
+            super::payout_no_route_streak(&pool, id).await.unwrap(),
+            Some(1),
+            "a counted no-route failure bumps the streak in the same write"
+        );
+        assert_eq!(
+            super::payout_failed_record_ns(&pool, id).await.unwrap(),
+            Some(123_456_789),
+            "the failed record accounted for is stored with the release"
+        );
+    }
+
+    /// A failure that is not a no-route one resets the streak, and a record
+    /// with no identity leaves the previously accounted one alone (COALESCE).
+    #[tokio::test]
+    async fn test_fail_order_payout_resets_streak_and_keeps_record_when_none() {
+        let pool = setup_orders_db().await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        let hash = "b".repeat(64);
+        insert_settled_order(&pool, id, "settled-hold-invoice").await;
+
+        // First claim: a counted no-route failure, with a record identity.
+        let first = super::claim_order_payout(&pool, id, &hash).await.unwrap();
+        assert!(
+            super::fail_order_payout(&pool, id, &hash, first, Some(true), Some(42))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            super::payout_no_route_streak(&pool, id).await.unwrap(),
+            Some(1)
+        );
+
+        // Second attempt: a counted non-no-route failure without a record.
+        let second = super::claim_order_payout(&pool, id, &hash).await.unwrap();
+        assert!(
+            super::fail_order_payout(&pool, id, &hash, second, Some(false), None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            super::payout_no_route_streak(&pool, id).await.unwrap(),
+            Some(0),
+            "a non-no-route failure resets the streak"
+        );
+        assert_eq!(
+            super::payout_failed_record_ns(&pool, id).await.unwrap(),
+            Some(42),
+            "a missing record identity must not erase the accounted one"
+        );
+    }
+
+    /// `None` for the streak leaves it untouched: a deferred failure (our own
+    /// node could not pay) is not a payment attempt and must not raise the cap.
+    #[tokio::test]
+    async fn test_fail_order_payout_none_streak_leaves_it_untouched() {
+        let pool = setup_orders_db().await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        let hash = "c".repeat(64);
+        insert_settled_order(&pool, id, "settled-hold-invoice").await;
+
+        let first = super::claim_order_payout(&pool, id, &hash).await.unwrap();
+        assert!(
+            super::fail_order_payout(&pool, id, &hash, first, Some(true), Some(7))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            super::payout_no_route_streak(&pool, id).await.unwrap(),
+            Some(1)
+        );
+
+        let second = super::claim_order_payout(&pool, id, &hash).await.unwrap();
+        assert!(
+            super::fail_order_payout(&pool, id, &hash, second, None, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            super::payout_no_route_streak(&pool, id).await.unwrap(),
+            Some(1),
+            "a deferred failure must not change the streak"
+        );
+        assert_eq!(
+            super::payout_failed_record_ns(&pool, id).await.unwrap(),
+            Some(7),
+            "a deferred failure must not record a new failed record"
+        );
+    }
+
+    /// A stale claim token cannot move the streak or the accounted record: both
+    /// live in the same claim-scoped UPDATE as the marker release.
+    #[tokio::test]
+    async fn test_fail_order_payout_stale_token_does_not_move_streak_or_record() {
+        let pool = setup_orders_db().await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        let hash = "d".repeat(64);
+        insert_settled_order(&pool, id, "settled-hold-invoice").await;
+
+        let stale = super::claim_order_payout(&pool, id, &hash).await.unwrap();
+        // A newer claim owns the row (reclaim bumps the token).
+        let fresh = super::reclaim_order_payout(&pool, id, &hash, stale.unwrap())
+            .await
+            .unwrap();
+        assert!(fresh.is_some(), "the reclaim must win");
+
+        let owned = super::fail_order_payout(&pool, id, &hash, stale, Some(true), Some(999))
+            .await
+            .unwrap();
+        assert!(!owned, "a stale claim token must lose");
+        assert_eq!(
+            super::payout_no_route_streak(&pool, id).await.unwrap(),
+            Some(0),
+            "the stale caller must not bump the streak"
+        );
+        assert_eq!(
+            super::payout_failed_record_ns(&pool, id).await.unwrap(),
+            None,
+            "the stale caller must not record a failed record"
+        );
+        assert!(
+            payout_hash_of(&pool, id).await.is_some(),
+            "the fresh claim's marker must survive"
+        );
     }
 
     /// A stale caller (e.g. a watcher that outlived its own claim) must not
@@ -5612,7 +5758,7 @@ mod tests {
         let token_b = super::claim_order_payout(&pool, id_b, &current)
             .await
             .unwrap();
-        let owned = super::fail_order_payout(&pool, id_b, &stale, token_b)
+        let owned = super::fail_order_payout(&pool, id_b, &stale, token_b, None, None)
             .await
             .unwrap();
         assert!(!owned, "failing with a stale hash must report no ownership");
@@ -5698,9 +5844,11 @@ mod tests {
         let id = uuid::Uuid::new_v4();
         let hash = "b".repeat(64);
         insert_inflight_order(&pool, id, &hash, Some(1000)).await;
-        assert!(super::fail_order_payout(&pool, id, &hash, Some(1000))
-            .await
-            .unwrap());
+        assert!(
+            super::fail_order_payout(&pool, id, &hash, Some(1000), None, None)
+                .await
+                .unwrap()
+        );
 
         let touched = super::touch_order_payout_claim(&pool, id, &hash, Some(1000))
             .await
@@ -5721,9 +5869,11 @@ mod tests {
         let old_hash = "c".repeat(64);
         let new_hash = "d".repeat(64);
         insert_inflight_order(&pool, id, &old_hash, Some(1000)).await;
-        assert!(super::fail_order_payout(&pool, id, &old_hash, Some(1000))
-            .await
-            .unwrap());
+        assert!(
+            super::fail_order_payout(&pool, id, &old_hash, Some(1000), None, None)
+                .await
+                .unwrap()
+        );
         let new_token = super::claim_order_payout(&pool, id, &new_hash)
             .await
             .unwrap()
@@ -5780,9 +5930,11 @@ mod tests {
             .unwrap()
             .unwrap();
         // Reconciler acts on its pre-touch snapshot (token 1000): loses.
-        assert!(!super::fail_order_payout(&pool, id, &hash, Some(1000))
-            .await
-            .unwrap());
+        assert!(
+            !super::fail_order_payout(&pool, id, &hash, Some(1000), None, None)
+                .await
+                .unwrap()
+        );
         assert_eq!(
             payout_hash_of(&pool, id).await.as_deref(),
             Some(hash.as_str())
@@ -5870,7 +6022,7 @@ mod tests {
         );
         // 3. re-arm retry on a failed outcome — loses.
         assert!(
-            !super::fail_order_payout(&pool, id, &hash, Some(stale))
+            !super::fail_order_payout(&pool, id, &hash, Some(stale), None, None)
                 .await
                 .unwrap(),
             "the stale process must not re-arm a claim it no longer owns"
