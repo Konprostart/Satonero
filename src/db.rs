@@ -5189,9 +5189,11 @@ mod tests {
 
         // Release and re-claim in the same second: the token of the released
         // claim must not work against the fresh claim.
-        assert!(super::fail_order_payout(&pool, id, &hash, Some(second), None, None)
-            .await
-            .unwrap());
+        assert!(
+            super::fail_order_payout(&pool, id, &hash, Some(second), None, None)
+                .await
+                .unwrap()
+        );
         let re_claimed = super::claim_order_payout(&pool, id, &hash)
             .await
             .unwrap()
@@ -5586,16 +5588,10 @@ mod tests {
         insert_settled_order(&pool, id, "settled-hold-invoice").await;
         let claimed_at = super::claim_order_payout(&pool, id, &hash).await.unwrap();
 
-        let owned = super::fail_order_payout(
-            &pool,
-            id,
-            &hash,
-            claimed_at,
-            Some(true),
-            Some(123_456_789),
-        )
-        .await
-        .unwrap();
+        let owned =
+            super::fail_order_payout(&pool, id, &hash, claimed_at, Some(true), Some(123_456_789))
+                .await
+                .unwrap();
         assert!(owned, "failing an owned claim must report ownership");
 
         assert!(payout_hash_of(&pool, id).await.is_none());
@@ -5622,16 +5618,23 @@ mod tests {
 
         // First claim: a counted no-route failure, with a record identity.
         let first = super::claim_order_payout(&pool, id, &hash).await.unwrap();
-        assert!(super::fail_order_payout(&pool, id, &hash, first, Some(true), Some(42))
-            .await
-            .unwrap());
-        assert_eq!(super::payout_no_route_streak(&pool, id).await.unwrap(), Some(1));
+        assert!(
+            super::fail_order_payout(&pool, id, &hash, first, Some(true), Some(42))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            super::payout_no_route_streak(&pool, id).await.unwrap(),
+            Some(1)
+        );
 
         // Second attempt: a counted non-no-route failure without a record.
         let second = super::claim_order_payout(&pool, id, &hash).await.unwrap();
-        assert!(super::fail_order_payout(&pool, id, &hash, second, Some(false), None)
-            .await
-            .unwrap());
+        assert!(
+            super::fail_order_payout(&pool, id, &hash, second, Some(false), None)
+                .await
+                .unwrap()
+        );
         assert_eq!(
             super::payout_no_route_streak(&pool, id).await.unwrap(),
             Some(0),
@@ -5654,15 +5657,22 @@ mod tests {
         insert_settled_order(&pool, id, "settled-hold-invoice").await;
 
         let first = super::claim_order_payout(&pool, id, &hash).await.unwrap();
-        assert!(super::fail_order_payout(&pool, id, &hash, first, Some(true), Some(7))
-            .await
-            .unwrap());
-        assert_eq!(super::payout_no_route_streak(&pool, id).await.unwrap(), Some(1));
+        assert!(
+            super::fail_order_payout(&pool, id, &hash, first, Some(true), Some(7))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            super::payout_no_route_streak(&pool, id).await.unwrap(),
+            Some(1)
+        );
 
         let second = super::claim_order_payout(&pool, id, &hash).await.unwrap();
-        assert!(super::fail_order_payout(&pool, id, &hash, second, None, None)
-            .await
-            .unwrap());
+        assert!(
+            super::fail_order_payout(&pool, id, &hash, second, None, None)
+                .await
+                .unwrap()
+        );
         assert_eq!(
             super::payout_no_route_streak(&pool, id).await.unwrap(),
             Some(1),
@@ -5691,16 +5701,9 @@ mod tests {
             .unwrap();
         assert!(fresh.is_some(), "the reclaim must win");
 
-        let owned = super::fail_order_payout(
-            &pool,
-            id,
-            &hash,
-            stale,
-            Some(true),
-            Some(999),
-        )
-        .await
-        .unwrap();
+        let owned = super::fail_order_payout(&pool, id, &hash, stale, Some(true), Some(999))
+            .await
+            .unwrap();
         assert!(!owned, "a stale claim token must lose");
         assert_eq!(
             super::payout_no_route_streak(&pool, id).await.unwrap(),
@@ -5841,9 +5844,11 @@ mod tests {
         let id = uuid::Uuid::new_v4();
         let hash = "b".repeat(64);
         insert_inflight_order(&pool, id, &hash, Some(1000)).await;
-        assert!(super::fail_order_payout(&pool, id, &hash, Some(1000), None, None)
-            .await
-            .unwrap());
+        assert!(
+            super::fail_order_payout(&pool, id, &hash, Some(1000), None, None)
+                .await
+                .unwrap()
+        );
 
         let touched = super::touch_order_payout_claim(&pool, id, &hash, Some(1000))
             .await
@@ -5864,9 +5869,11 @@ mod tests {
         let old_hash = "c".repeat(64);
         let new_hash = "d".repeat(64);
         insert_inflight_order(&pool, id, &old_hash, Some(1000)).await;
-        assert!(super::fail_order_payout(&pool, id, &old_hash, Some(1000), None, None)
-            .await
-            .unwrap());
+        assert!(
+            super::fail_order_payout(&pool, id, &old_hash, Some(1000), None, None)
+                .await
+                .unwrap()
+        );
         let new_token = super::claim_order_payout(&pool, id, &new_hash)
             .await
             .unwrap()
@@ -5923,9 +5930,11 @@ mod tests {
             .unwrap()
             .unwrap();
         // Reconciler acts on its pre-touch snapshot (token 1000): loses.
-        assert!(!super::fail_order_payout(&pool, id, &hash, Some(1000), None, None)
-            .await
-            .unwrap());
+        assert!(
+            !super::fail_order_payout(&pool, id, &hash, Some(1000), None, None)
+                .await
+                .unwrap()
+        );
         assert_eq!(
             payout_hash_of(&pool, id).await.as_deref(),
             Some(hash.as_str())

@@ -1603,13 +1603,11 @@ async fn dispatch_payout(
                     // streak as it is.
                     None
                 } else {
-                    Some(
-                        failed.is_some_and(|(f, _)| {
-                            f.failure_reason
-                                == fedimint_tonic_lnd::lnrpc::PaymentFailureReason::FailureReasonNoRoute
-                                    as i32
-                        }),
-                    )
+                    Some(failed.is_some_and(|(f, _)| {
+                        f.failure_reason
+                            == fedimint_tonic_lnd::lnrpc::PaymentFailureReason::FailureReasonNoRoute
+                                as i32
+                    }))
                 };
                 let failed_record_ns = if deferred {
                     None
@@ -2045,8 +2043,15 @@ pub async fn reconcile_inflight_payout(
         Ok(bytes) if bytes.len() == 32 => bytes,
         _ => {
             warn!("Order {order_id}: malformed payout_payment_hash; clearing and re-arming retry");
-            crate::db::fail_order_payout(pool, order_id, payout_payment_hash, claim_token, None, None)
-                .await?;
+            crate::db::fail_order_payout(
+                pool,
+                order_id,
+                payout_payment_hash,
+                claim_token,
+                None,
+                None,
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -2211,11 +2216,7 @@ pub async fn reconcile_inflight_payout(
                             as i32,
                 )
             };
-            let failed_record_ns = if deferred {
-                None
-            } else {
-                failed_record_ns
-            };
+            let failed_record_ns = if deferred { None } else { failed_record_ns };
             // Re-arm retry, and — only if we still owned this claim — run the
             // same failure bookkeeping the in-process watcher does, so a payout
             // that resolves only through reconciliation (watcher lost across a
@@ -2666,9 +2667,11 @@ mod tests {
         let token = crate::db::claim_order_payout(&pool, order.id, &hash)
             .await
             .unwrap();
-        assert!(crate::db::fail_order_payout(&pool, order.id, &hash, token, None, None)
-            .await
-            .unwrap());
+        assert!(
+            crate::db::fail_order_payout(&pool, order.id, &hash, token, None, None)
+                .await
+                .unwrap()
+        );
 
         assert_eq!(
             crate::db::payout_no_route_streak(&pool, order.id)
@@ -2706,16 +2709,11 @@ mod tests {
         let token = crate::db::claim_order_payout(&pool, order.id, &hash)
             .await
             .unwrap();
-        assert!(crate::db::fail_order_payout(
-            &pool,
-            order.id,
-            &hash,
-            token,
-            Some(true),
-            Some(777)
-        )
-        .await
-        .unwrap());
+        assert!(
+            crate::db::fail_order_payout(&pool, order.id, &hash, token, Some(true), Some(777))
+                .await
+                .unwrap()
+        );
 
         assert_eq!(
             crate::db::payout_no_route_streak(&pool, order.id)
