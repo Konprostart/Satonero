@@ -52,7 +52,11 @@ pub struct Chat {
     pub chat_type: String,
 }
 
+/// Envelope every Bot API call returns. `T` is bounded explicitly because the
+/// derived `Deserialize` adds `T: Deserialize` and the default `serde` bound
+/// otherwise makes the compiler demand `T: Default` for `serde_json::from_str`.
 #[derive(Debug, Deserialize)]
+#[serde(bound(deserialize = "T: serde::de::DeserializeOwned"))]
 struct ApiEnvelope<T> {
     ok: bool,
     #[serde(default)]

@@ -78,31 +78,6 @@ pub async fn start_scheduler(ctx: AppContext) {
 /// robust, low-coupling refresh strategy. The event loop also adds a key the
 /// moment it accepts a create or take (#857); this rebuild is what prunes keys
 /// whose orders have gone terminal.
-
-/// Keeps one long-poll lane running per connected user bot.
-///
-/// The tick only *starts* lanes; each lane then runs on its own until its
-/// link disappears. Starting is idempotent through `PollRegistry`, so a tick
-/// that overlaps a slow lane never creates a second poller for the same bot
-/// (Telegram would answer 409 for the duplicate). Failures inside a lane are
-/// logged and backed off there; this job never fails the node.
-async fn job_telegram_polls(ctx: AppContext) {
-    const TICK: u64 = 15;
-    let registry = std::sync::Arc::new(crate::telegram::PollRegistry::new());
-    tokio::spawn(async move {
-        loop {
-            match crate::telegram::poll::run_poll_tick(ctx.pool(), ctx.keys(), registry.clone())
-                .await
-            {
-                Ok(0) => {}
-                Ok(n) => tracing::debug!("telegram: started {n} poll lane(s)"),
-                Err(e) => tracing::warn!("telegram: poll tick failed: {e}"),
-            }
-            tokio::time::sleep(tokio::time::Duration::from_secs(TICK)).await;
-        }
-    });
-}
-
 async fn job_refresh_active_pubkeys(ctx: AppContext) {
     let interval = ctx.settings().mostro.active_pubkeys_refresh_interval.max(1);
     tokio::spawn(async move {
@@ -126,6 +101,30 @@ async fn job_refresh_active_pubkeys(ctx: AppContext) {
                 }
             }
             tokio::time::sleep(tokio::time::Duration::from_secs(interval)).await;
+        }
+    });
+}
+
+/// Keeps one long-poll lane running per connected user bot.
+///
+/// The tick only *starts* lanes; each lane then runs on its own until its
+/// link disappears. Starting is idempotent through `PollRegistry`, so a tick
+/// that overlaps a slow lane never creates a second poller for the same bot
+/// (Telegram would answer 409 for the duplicate). Failures inside a lane are
+/// logged and backed off there; this job never fails the node.
+async fn job_telegram_polls(ctx: AppContext) {
+    const TICK: u64 = 15;
+    let registry = std::sync::Arc::new(crate::telegram::PollRegistry::new());
+    tokio::spawn(async move {
+        loop {
+            match crate::telegram::poll::run_poll_tick(ctx.pool(), ctx.keys(), registry.clone())
+                .await
+            {
+                Ok(0) => {}
+                Ok(n) => tracing::debug!("telegram: started {n} poll lane(s)"),
+                Err(e) => tracing::warn!("telegram: poll tick failed: {e}"),
+            }
+            tokio::time::sleep(tokio::time::Duration::from_secs(TICK)).await;
         }
     });
 }

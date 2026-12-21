@@ -134,7 +134,7 @@ pub async fn handle(
                 error: None,
                 status: Some(status.into()),
             },
-            Err(_) => error_body("status", "could not read status"),
+            Err(_) => return Ok(error_body("status", "could not read status")),
         },
         "disconnect" => match telegram::disconnect(pool, identity).await {
             Ok(_) => Response {
@@ -144,9 +144,9 @@ pub async fn handle(
                 error: None,
                 status: Some(telegram::LinkStatus::absent().into()),
             },
-            Err(_) => error_body("disconnect", "could not disconnect"),
+            Err(_) => return Ok(error_body("disconnect", "could not disconnect")),
         },
-        _ => error_body(&req.op, "unknown op"),
+        _ => return Ok(error_body(&req.op, "unknown op")),
     };
 
     serde_json::to_string(&response)
