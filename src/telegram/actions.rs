@@ -26,16 +26,17 @@ use tracing::info;
 
 use crate::telegram;
 
-/// Marker that identifies a Telegram-control DM.
-const MARKER: &str = "satonero_telegram";
+/// JSON key that identifies a Telegram-control DM.
+pub const MARKER: &str = "satonero_telegram";
 /// Only this version is understood; a future one is refused rather than
 /// silently misread.
 const VERSION: &str = "v1";
 
 #[derive(Debug, Deserialize)]
 struct Request {
+    /// Carried under the `satonero_telegram` key; holds the wire version.
     #[serde(rename = "satonero_telegram")]
-    marker: String,
+    version: String,
     #[serde(default)]
     op: String,
     #[serde(default)]
@@ -63,9 +64,11 @@ struct StatusPayload {
 
 /// True when `text` is a Telegram-control DM rather than a normal message.
 pub fn is_telegram_dm(text: &str) -> bool {
+    // The `satonero_telegram` KEY must be present (that is what `Request`'s
+    // rename enforces); its VALUE is the wire version we understand.
     text.trim_start().starts_with('{')
         && serde_json::from_str::<Request>(text)
-            .map(|r| r.marker == MARKER)
+            .map(|r| r.version == VERSION)
             .unwrap_or(false)
 }
 
@@ -82,7 +85,7 @@ pub async fn handle(
     let req: Request = serde_json::from_str(text)
         .map_err(|_| MostroCantDo(mostro_core::error::CantDoReason::InvalidPayload))?;
 
-    if req.marker != MARKER {
+    if req.version != VERSION {
         return Err(MostroCantDo(
             mostro_core::error::CantDoReason::InvalidPayload,
         ));
