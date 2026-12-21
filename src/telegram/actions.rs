@@ -82,6 +82,16 @@ pub async fn handle(
     identity: &str,
     text: &str,
 ) -> Result<String, MostroError> {
+    // A control DM is a few hundred bytes; anything larger is not ours (and a
+    // huge body is a cheap way to make the node parse attacker-controlled
+    // JSON). Reject before parsing.
+    const MAX_CONTROL_DM_BYTES: usize = 1024;
+    if text.len() > MAX_CONTROL_DM_BYTES {
+        return Err(MostroCantDo(
+            mostro_core::error::CantDoReason::InvalidPayload,
+        ));
+    }
+
     let req: Request = serde_json::from_str(text)
         .map_err(|_| MostroCantDo(mostro_core::error::CantDoReason::InvalidPayload))?;
 

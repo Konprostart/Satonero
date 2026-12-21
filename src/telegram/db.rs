@@ -18,6 +18,8 @@ pub struct TelegramLink {
     pub update_offset: i64,
     pub state: String,
     pub linked_at: Option<i64>,
+    /// Bumped on every connect; a poll lane stops when this changes.
+    pub generation: i64,
 }
 
 fn db_err<E: std::fmt::Display>(e: E) -> MostroError {
@@ -38,9 +40,10 @@ pub async fn upsert_link(
     sqlx::query(
         "INSERT INTO telegram_link
             (master_pubkey, bot_token_enc, bot_username, bot_id, chat_id,
-             update_offset, state, linked_at, created_at)
-         VALUES (?1, ?2, ?3, ?4, NULL, 0, 'pending', NULL, ?5)
+             update_offset, state, linked_at, created_at, generation)
+         VALUES (?1, ?2, ?3, ?4, NULL, 0, 'pending', NULL, ?5, 1)
          ON CONFLICT(master_pubkey) DO UPDATE SET
+            generation    = telegram_link.generation + 1,
             bot_token_enc = excluded.bot_token_enc,
             bot_username  = excluded.bot_username,
             bot_id        = excluded.bot_id,
@@ -56,7 +59,11 @@ pub async fn upsert_link(
             linked_at     = CASE
                               WHEN telegram_link.bot_id = excluded.bot_id
                               THEN telegram_link.linked_at
-                              ELSE NULL END",
+                              ELSE NULL END,
+            update_offset = CASE
+                              WHEN telegram_link.bot_id = excluded.bot_id
+                              THEN telegram_link.update_offset
+                              ELSE 0 END",
     )
     .bind(master_pubkey)
     .bind(token_enc)
@@ -76,7 +83,7 @@ pub async fn get_link(
 ) -> Result<Option<TelegramLink>, MostroError> {
     sqlx::query_as::<_, TelegramLink>(
         "SELECT master_pubkey, bot_token_enc, bot_username, bot_id, chat_id,
-                update_offset, state, linked_at
+                update_offset, state, linked_at, generation
          FROM telegram_link WHERE master_pubkey = ?1",
     )
     .bind(master_pubkey)
@@ -90,7 +97,7 @@ pub async fn get_link(
 pub async fn polls_pending(pool: &Pool<Sqlite>) -> Result<Vec<TelegramLink>, MostroError> {
     sqlx::query_as::<_, TelegramLink>(
         "SELECT master_pubkey, bot_token_enc, bot_username, bot_id, chat_id,
-                update_offset, state, linked_at
+                update_offset, state, linked_at, generation
          FROM telegram_link WHERE state IN ('pending', 'linked')",
     )
     .fetch_all(pool)

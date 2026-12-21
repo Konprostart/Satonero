@@ -22,6 +22,10 @@ CREATE TABLE IF NOT EXISTS telegram_link (
     update_offset   INTEGER NOT NULL DEFAULT 0,
     -- 'pending' (no /start yet), 'linked' (chat_id bound), 'disabled'.
     state           TEXT NOT NULL DEFAULT 'pending',
+    -- Bumped on every connect. A poll lane captures it at start and stops as
+    -- soon as it changes, so replacing a token can never leave the previous
+    -- bot (or its offset) polling in the background.
+    generation      INTEGER NOT NULL DEFAULT 1,
     linked_at       INTEGER,
     created_at      INTEGER NOT NULL
 );

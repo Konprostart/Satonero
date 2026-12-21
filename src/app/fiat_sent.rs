@@ -46,6 +46,20 @@ pub async fn fiat_sent_action(
         reputation: None,
     };
 
+    // Telegram: the seller must now check their bank and release. This is the
+    // single most time-sensitive event in the trade, so it is pushed as soon
+    // as the status changed, deduped per (order, event) and never fatal.
+    if let Err(e) = crate::telegram::notify::notify_order(
+        pool,
+        my_keys,
+        &order_updated.id.to_string(),
+        crate::telegram::TradeEvent::FiatSent,
+    )
+    .await
+    {
+        tracing::warn!("telegram: fiat-sent notification skipped: {e}");
+    }
+
     // Notify seller that fiat was sent
     enqueue_order_msg(
         None,

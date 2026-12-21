@@ -57,9 +57,10 @@ pub async fn run_poll_tick(
         let keys = node_keys.clone();
         let registry = registry.clone();
         let bot_id = link.bot_id;
+        let generation = link.generation;
         tokio::spawn(async move {
-            info!("telegram: poll lane started for bot {bot_id}");
-            if let Err(e) = poll_lane(&pool, &keys, &key).await {
+            info!("telegram: poll lane started for bot {bot_id} (gen {generation})");
+            if let Err(e) = poll_lane(&pool, &keys, &key, generation).await {
                 warn!("telegram: poll lane for bot {bot_id} ended: {e}");
             }
             registry.active.lock().await.remove(&key);
@@ -75,6 +76,7 @@ async fn poll_lane(
     pool: &Pool<Sqlite>,
     node_keys: &Keys,
     master_pubkey: &str,
+    generation: i64,
 ) -> Result<(), MostroError> {
     // A webhook set on the bot makes getUpdates answer 409, so clear it once
     // before the loop. This is what makes a freshly pasted token work.
@@ -117,6 +119,17 @@ async fn poll_lane(
                 return Ok(());
             }
         };
+        // A connect (new token, or the same token re-saved) bumps the
+        // generation. This lane holds the previous bot's token and offset, so
+        // it must stop instead of draining updates with credentials the user
+        // has replaced.
+        if link.generation != generation {
+            info!(
+                "telegram: bot {} replaced (gen {generation} -> {}), lane stopping",
+                link.bot_id, link.generation
+            );
+            return Ok(());
+        }
         let token = match crypto::decrypt(node_keys, &link.bot_token_enc) {
             Ok(t) => t,
             Err(_) => return Ok(()),

@@ -487,6 +487,19 @@ async fn cancel_order_by_maker<L: CancelLightning + Send>(
         .await
         .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
 
+    // Telegram: both parties want to know an order died. Best-effort and
+    // deduped per (order, event), so it can never fail or duplicate.
+    if let Err(e) = crate::telegram::notify::notify_order(
+        pool,
+        my_keys,
+        &order.id.to_string(),
+        crate::telegram::TradeEvent::Canceled,
+    )
+    .await
+    {
+        tracing::warn!("telegram: cancel notification skipped: {e}");
+    }
+
     enqueue_order_msg(
         request_id,
         Some(order.id),
