@@ -416,4 +416,41 @@ mod tests {
         assert_eq!(value["ok"], false);
         assert_eq!(value["error"], "missing enabled");
     }
+
+    #[tokio::test]
+    async fn disconnect_removes_the_link_and_reports_absent_status() {
+        let (pool, keys) = pool_with_linked_user().await;
+        let body = handle(
+            &pool,
+            &keys,
+            "alice",
+            r#"{"satonero_telegram":"v1","op":"disconnect"}"#,
+        )
+        .await
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["op"], "disconnect");
+        assert_eq!(value["status"]["state"], "none");
+        assert_eq!(value["status"]["linked"], false);
+        assert_eq!(value["status"]["notifications_enabled"], false);
+        assert!(!body.contains("test-token"));
+
+        // A later status read is also absent; the stored bot is really gone.
+        let status = handle(
+            &pool,
+            &keys,
+            "alice",
+            r#"{"satonero_telegram":"v1","op":"status"}"#,
+        )
+        .await
+        .unwrap();
+        let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+        assert_eq!(status["status"]["state"], "none");
+        assert!(telegram::status(&pool, "alice")
+            .await
+            .unwrap()
+            .bot_id
+            .is_none());
+    }
 }

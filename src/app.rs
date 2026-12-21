@@ -789,8 +789,13 @@ async fn telegram_dm_action(ctx: &AppContext, event: &UnwrappedMessage) -> Resul
     let identity = event.identity.to_string();
     let reply = crate::telegram::handle_dm(ctx.pool(), ctx.keys(), &identity, &text).await?;
 
-    // Answer on the same DM channel. A failed reply must not fail the action:
-    // the token has already been stored (or refused) by this point.
+    // Answer on the same DM channel the client is listening on. In
+    // reputation mode the transport `p` tag is the trade key (`event.sender`),
+    // while the master key (`event.identity`) is the authenticated account
+    // identity used for the link row. Sending to the identity would leave the
+    // app subscribed to the trade key without ever receiving the reply.
+    // A failed reply must not fail the action: the token has already been
+    // stored (or refused) by this point.
     let out = Message::new_dm(
         None,
         None,
@@ -801,10 +806,18 @@ async fn telegram_dm_action(ctx: &AppContext, event: &UnwrappedMessage) -> Resul
         Ok(p) => p,
         Err(_) => return Ok(()),
     };
-    if let Err(e) = crate::util::send_dm(event.identity, ctx.keys(), &payload, None).await {
+    if let Err(e) =
+        crate::util::send_dm(telegram_reply_target(event), ctx.keys(), &payload, None).await
+    {
         tracing::warn!("telegram: could not answer the control DM: {e}");
     }
     Ok(())
+}
+
+/// The client listens for the control reply on the transport key it sent the
+/// DM from, not on the master identity that authorises the link row.
+fn telegram_reply_target(event: &UnwrappedMessage) -> nostr_sdk::prelude::PublicKey {
+    event.sender
 }
 
 #[cfg(test)]
@@ -873,6 +886,13 @@ mod tests {
             identity: identity.public_key(),
             created_at: Timestamp::now(),
         }
+    }
+
+    #[test]
+    fn telegram_reply_uses_the_transport_sender_not_the_master_identity() {
+        let event = create_test_unwrapped_message();
+        assert_ne!(event.sender, event.identity);
+        assert_eq!(telegram_reply_target(&event), event.sender);
     }
 
     #[test]
