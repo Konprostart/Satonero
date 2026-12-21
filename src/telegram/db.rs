@@ -30,6 +30,9 @@ pub struct TelegramLink {
     pub pairing_hash: Option<String>,
     /// Absolute expiry for `pairing_hash`, in unix seconds.
     pub pairing_expires: Option<i64>,
+    /// The user's own switch for push notifications. Independent of the link
+    /// state: 0 keeps the token and chat_id but stops delivery.
+    pub notifications_enabled: bool,
 }
 
 fn db_err<E: std::fmt::Display>(e: E) -> MostroError {
@@ -103,7 +106,7 @@ pub async fn get_link(
     sqlx::query_as::<_, TelegramLink>(
         "SELECT master_pubkey, bot_token_enc, bot_username, bot_id, chat_id,
                 update_offset, state, linked_at, generation,
-                pairing_hash, pairing_expires
+                pairing_hash, pairing_expires, notifications_enabled
          FROM telegram_link WHERE master_pubkey = ?1",
     )
     .bind(master_pubkey)
@@ -118,7 +121,7 @@ pub async fn polls_pending(pool: &Pool<Sqlite>) -> Result<Vec<TelegramLink>, Mos
     sqlx::query_as::<_, TelegramLink>(
         "SELECT master_pubkey, bot_token_enc, bot_username, bot_id, chat_id,
                 update_offset, state, linked_at, generation,
-                pairing_hash, pairing_expires
+                pairing_hash, pairing_expires, notifications_enabled
          FROM telegram_link WHERE state IN ('pending', 'linked')",
     )
     .fetch_all(pool)
@@ -241,6 +244,28 @@ pub async fn delete_link(pool: &Pool<Sqlite>, master_pubkey: &str) -> Result<boo
     Ok(res.rows_affected() > 0)
 }
 
+/// Turns the user's trade notifications on or off without touching the token,
+/// the bot identity or the bound `chat_id`.
+///
+/// Returns `true` when a link row was updated, `false` when the user has no
+/// bot connected (there is nothing to toggle yet).
+pub async fn set_notifications_enabled(
+    pool: &Pool<Sqlite>,
+    master_pubkey: &str,
+    enabled: bool,
+) -> Result<bool, MostroError> {
+    let res = sqlx::query(
+        "UPDATE telegram_link SET notifications_enabled = ?2
+         WHERE master_pubkey = ?1",
+    )
+    .bind(master_pubkey)
+    .bind(enabled)
+    .execute(pool)
+    .await
+    .map_err(db_err)?;
+    Ok(res.rows_affected() == 1)
+}
+
 /// Claims the right to send one notification for `(order_id, event)`.
 ///
 /// Returns `true` for the first caller only; a duplicate or retried trade
@@ -358,7 +383,8 @@ mod tests {
                 linked_at INTEGER,
                 created_at INTEGER NOT NULL,
                 pairing_hash TEXT,
-                pairing_expires INTEGER
+                pairing_expires INTEGER,
+                notifications_enabled INTEGER NOT NULL DEFAULT 1
             )
             "#,
         )
@@ -619,6 +645,7 @@ mod tests {
             bot_id: Some(111),
             linked: false,
             start_link: None,
+            notifications_enabled: true,
         };
         let payload = status.to_payload();
         assert!(!payload.contains(&c.nonce));
@@ -712,7 +739,8 @@ mod tests {
                 linked_at INTEGER,
                 created_at INTEGER NOT NULL,
                 pairing_hash TEXT,
-                pairing_expires INTEGER
+                pairing_expires INTEGER,
+                notifications_enabled INTEGER NOT NULL DEFAULT 1
             )
             "#,
         )
@@ -752,5 +780,49 @@ mod tests {
         assert!(!set_offset(&pool, "alice", 111, generation, 42)
             .await
             .unwrap());
+    }
+
+    #[tokio::test]
+    async fn notifications_toggle_persists_without_touching_the_link() {
+        let pool = setup().await;
+        let c = connect(&pool, "alice", 111).await;
+        assert!(try_bind(&pool, "alice", &c.nonce, 5555).await);
+
+        let before = get_link(&pool, "alice").await.unwrap().unwrap();
+        assert!(before.notifications_enabled, "fresh connect starts on");
+        assert_eq!(before.chat_id, Some(5555));
+
+        // Off: the link, token, bot and chat_id stay exactly as they were.
+        assert!(set_notifications_enabled(&pool, "alice", false)
+            .await
+            .unwrap());
+        let off = get_link(&pool, "alice").await.unwrap().unwrap();
+        assert!(!off.notifications_enabled);
+        assert_eq!(off.state, before.state);
+        assert_eq!(off.bot_id, before.bot_id);
+        assert_eq!(off.bot_username, before.bot_username);
+        assert_eq!(off.bot_token_enc, before.bot_token_enc);
+        assert_eq!(off.chat_id, Some(5555));
+        assert_eq!(off.linked_at, before.linked_at);
+        assert_eq!(off.generation, before.generation);
+
+        // On again: no new /start, no new connect, same pairing stays valid.
+        assert!(set_notifications_enabled(&pool, "alice", true)
+            .await
+            .unwrap());
+        let on = get_link(&pool, "alice").await.unwrap().unwrap();
+        assert!(on.notifications_enabled);
+        assert_eq!(on.state, before.state);
+        assert_eq!(on.chat_id, Some(5555));
+        assert_eq!(on.generation, before.generation);
+    }
+
+    #[tokio::test]
+    async fn notifications_toggle_without_a_link_updates_nothing() {
+        let pool = setup().await;
+        assert!(!set_notifications_enabled(&pool, "nobody", true)
+            .await
+            .unwrap());
+        assert!(get_link(&pool, "nobody").await.unwrap().is_none());
     }
 }

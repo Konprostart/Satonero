@@ -41,6 +41,9 @@ struct Request {
     op: String,
     #[serde(default)]
     token: Option<String>,
+    /// Only read by the `notifications` op: the user's new switch value.
+    #[serde(default)]
+    enabled: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -64,6 +67,9 @@ struct StatusPayload {
     /// `connect` response; status reads leave it absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     start_link: Option<String>,
+    /// The user's own notification switch, so the app can show the real
+    /// daemon value instead of a local-only preference.
+    notifications_enabled: bool,
 }
 
 /// True when `text` is a Telegram-control DM rather than a normal message.
@@ -131,7 +137,7 @@ pub async fn handle(
                     // Report the reason without ever including the token.
                     let reason = match e {
                         MostroCantDo(_) => "invalid token",
-                        _ => "telegram rejected the bot",
+                        _ => "telegram unreachable",
                     };
                     Response {
                         satonero_telegram: VERSION,
@@ -163,6 +169,21 @@ pub async fn handle(
             },
             Err(_) => return Ok(error_body("disconnect", "could not disconnect")),
         },
+        "notifications" => {
+            let Some(enabled) = req.enabled else {
+                return Ok(error_body("notifications", "missing enabled"));
+            };
+            match telegram::set_notifications(pool, identity, enabled).await {
+                Ok(status) => Response {
+                    satonero_telegram: VERSION,
+                    ok: true,
+                    op: "notifications",
+                    error: None,
+                    status: Some(status.into()),
+                },
+                Err(_) => return Ok(error_body("notifications", "could not save setting")),
+            }
+        }
         _ => return Ok(error_body(&req.op, "unknown op")),
     };
 
@@ -186,6 +207,7 @@ impl From<telegram::LinkStatus> for StatusPayload {
             bot_id: s.bot_id,
             linked: s.linked,
             start_link: s.start_link,
+            notifications_enabled: s.notifications_enabled,
         }
     }
 }
@@ -234,11 +256,164 @@ mod tests {
                 bot_id: Some(42),
                 linked: false,
                 start_link: Some(start_link.clone()),
+                notifications_enabled: true,
             })),
         };
         let body = serde_json::to_string(&response).unwrap();
         let value: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(value["status"]["start_link"], start_link);
+        assert_eq!(value["status"]["notifications_enabled"], true);
         assert!(!body.contains("token"));
+    }
+
+    #[test]
+    fn parses_the_notifications_op() {
+        let req: Request = serde_json::from_str(
+            r#"{"satonero_telegram":"v1","op":"notifications","enabled":false}"#,
+        )
+        .unwrap();
+        assert_eq!(req.op, "notifications");
+        assert_eq!(req.enabled, Some(false));
+        assert!(is_telegram_dm(
+            r#"{"satonero_telegram":"v1","op":"notifications","enabled":true}"#
+        ));
+    }
+
+    #[test]
+    fn status_payload_always_reports_the_notifications_flag() {
+        let absent = StatusPayload::from(telegram::LinkStatus::absent());
+        assert!(!absent.notifications_enabled);
+        let body = serde_json::to_string(&absent).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["notifications_enabled"], false);
+    }
+
+    async fn pool_with_linked_user() -> (Pool<Sqlite>, Keys) {
+        use sqlx::sqlite::SqlitePoolOptions;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"
+            CREATE TABLE telegram_link (
+                master_pubkey TEXT PRIMARY KEY,
+                bot_token_enc BLOB NOT NULL,
+                bot_username TEXT NOT NULL,
+                bot_id INTEGER NOT NULL,
+                chat_id INTEGER,
+                update_offset INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL DEFAULT 'pending',
+                generation INTEGER NOT NULL DEFAULT 1,
+                linked_at INTEGER,
+                created_at INTEGER NOT NULL,
+                pairing_hash TEXT,
+                pairing_expires INTEGER,
+                notifications_enabled INTEGER NOT NULL DEFAULT 1
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let keys = Keys::generate();
+        let sealed = telegram::crypto::encrypt(&keys, "111:test-token").unwrap();
+        sqlx::query(
+            "INSERT INTO telegram_link
+                (master_pubkey, bot_token_enc, bot_username, bot_id, chat_id,
+                 update_offset, state, linked_at, created_at, generation,
+                 pairing_hash, pairing_expires, notifications_enabled)
+             VALUES ('alice', ?1, 'bot111', 111, 5555, 0, 'linked', 1, 1, 1, NULL, NULL, 1)",
+        )
+        .bind(sealed)
+        .execute(&pool)
+        .await
+        .unwrap();
+        (pool, keys)
+    }
+
+    #[tokio::test]
+    async fn notifications_op_flips_the_persisted_switch_and_status_reports_it() {
+        let (pool, keys) = pool_with_linked_user().await;
+
+        let off = handle(
+            &pool,
+            &keys,
+            "alice",
+            r#"{"satonero_telegram":"v1","op":"notifications","enabled":false}"#,
+        )
+        .await
+        .unwrap();
+        let off: serde_json::Value = serde_json::from_str(&off).unwrap();
+        assert_eq!(off["ok"], true);
+        assert_eq!(off["op"], "notifications");
+        assert_eq!(off["status"]["notifications_enabled"], false);
+        // The link itself is untouched: still linked, same chat, bot still known.
+        assert_eq!(off["status"]["state"], "linked");
+        assert_eq!(off["status"]["linked"], true);
+        assert_eq!(off["status"]["bot_username"], "bot111");
+
+        // A later status read reports the persisted value, not a default.
+        let status = handle(
+            &pool,
+            &keys,
+            "alice",
+            r#"{"satonero_telegram":"v1","op":"status"}"#,
+        )
+        .await
+        .unwrap();
+        let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+        assert_eq!(status["status"]["notifications_enabled"], false);
+        assert_eq!(status["status"]["linked"], true);
+
+        // Back on: still no new pairing.
+        let on = handle(
+            &pool,
+            &keys,
+            "alice",
+            r#"{"satonero_telegram":"v1","op":"notifications","enabled":true}"#,
+        )
+        .await
+        .unwrap();
+        let on: serde_json::Value = serde_json::from_str(&on).unwrap();
+        assert_eq!(on["status"]["notifications_enabled"], true);
+        assert_eq!(on["status"]["linked"], true);
+        assert_eq!(on["status"]["state"], "linked");
+        // Never a token in any reply.
+        assert!(!on.to_string().contains("test-token"));
+    }
+
+    #[tokio::test]
+    async fn notifications_op_without_a_bot_returns_the_absent_status() {
+        let (pool, keys) = pool_with_linked_user().await;
+        let body = handle(
+            &pool,
+            &keys,
+            "nobody",
+            r#"{"satonero_telegram":"v1","op":"notifications","enabled":false}"#,
+        )
+        .await
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["status"]["state"], "none");
+        assert_eq!(value["status"]["notifications_enabled"], false);
+    }
+
+    #[tokio::test]
+    async fn notifications_op_without_the_enabled_field_is_an_error_body() {
+        let (pool, keys) = pool_with_linked_user().await;
+        let body = handle(
+            &pool,
+            &keys,
+            "alice",
+            r#"{"satonero_telegram":"v1","op":"notifications"}"#,
+        )
+        .await
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["error"], "missing enabled");
     }
 }

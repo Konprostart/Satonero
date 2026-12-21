@@ -371,7 +371,8 @@ mod tests {
                 linked_at INTEGER,
                 created_at INTEGER NOT NULL,
                 pairing_hash TEXT,
-                pairing_expires INTEGER
+                pairing_expires INTEGER,
+                notifications_enabled INTEGER NOT NULL DEFAULT 1
             )",
         )
         .execute(&pool)
