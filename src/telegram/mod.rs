@@ -95,10 +95,17 @@ pub async fn connect(
         ));
     }
 
-    // Prove the token is live before storing anything.
-    let me = api::get_me(token)
-        .await
-        .map_err(|e| MostroInternalErr(ServiceError::IOError(format!("telegram getMe: {e}"))))?;
+    // Prove the token is live before storing anything. A rejected token is
+    // the user's mistake (CantDo → the app says "Invalid bot token"); a
+    // transport failure means the node could not reach Telegram and must not
+    // be reported as a bad token.
+    let me = api::get_me(token).await.map_err(|e| {
+        if api::is_auth_error(&e) || e.status == Some(400) {
+            MostroCantDo(mostro_core::error::CantDoReason::InvalidParameters)
+        } else {
+            MostroInternalErr(ServiceError::IOError(format!("telegram getMe: {e}")))
+        }
+    })?;
     if !me.is_bot {
         return Err(MostroCantDo(
             mostro_core::error::CantDoReason::InvalidParameters,

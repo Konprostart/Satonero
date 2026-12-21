@@ -137,7 +137,7 @@ pub async fn handle(
                     // Report the reason without ever including the token.
                     let reason = match e {
                         MostroCantDo(_) => "invalid token",
-                        _ => "telegram rejected the bot",
+                        _ => "telegram unreachable",
                     };
                     Response {
                         satonero_telegram: VERSION,
