@@ -35,6 +35,9 @@ pub struct LinkStatus {
     /// `connect` that minted it — the app puts it behind "Open my Telegram
     /// bot", and it is never stored or returned again.
     pub start_link: Option<String>,
+    /// The user's own notification switch. Reported so the app can show the
+    /// real daemon state instead of a local-only preference.
+    pub notifications_enabled: bool,
 }
 
 impl LinkStatus {
@@ -45,13 +48,14 @@ impl LinkStatus {
             bot_id: None,
             linked: false,
             start_link: None,
+            notifications_enabled: false,
         }
     }
 
     /// Serialised for the app. By construction there is no token field.
     pub fn to_payload(&self) -> String {
         format!(
-            "{{\"state\":\"{}\",\"bot_username\":{},\"bot_id\":{},\"linked\":{},\"start_link\":{}}}",
+            "{{\"state\":\"{}\",\"bot_username\":{},\"bot_id\":{},\"linked\":{},\"start_link\":{},\"notifications_enabled\":{}}}",
             self.state,
             match &self.bot_username {
                 Some(u) => format!("\"{u}\""),
@@ -65,7 +69,8 @@ impl LinkStatus {
             match &self.start_link {
                 Some(l) => format!("\"{l}\""),
                 None => "null".to_string(),
-            }
+            },
+            self.notifications_enabled
         )
     }
 }
@@ -134,6 +139,9 @@ pub async fn connect(
         bot_id: Some(me.id),
         linked: false,
         start_link: Some(start_link),
+        // A fresh connect starts with notifications on, matching both the
+        // migration default and what the app switch expects to show.
+        notifications_enabled: true,
     })
 }
 
@@ -149,8 +157,26 @@ pub async fn status(pool: &Pool<Sqlite>, master_pubkey: &str) -> Result<LinkStat
             // A fresh challenge is only ever handed out by `connect`; a status
             // read must not resurrect one.
             start_link: None,
+            notifications_enabled: l.notifications_enabled,
         }),
     }
+}
+
+/// Turns trade notifications on or off for a user's linked bot.
+///
+/// This only flips the preference: the token, bot identity and bound chat_id
+/// are left untouched, so re-enabling needs no new `/start` pairing. A user
+/// with no bot connected gets the unchanged absent status back.
+pub async fn set_notifications(
+    pool: &Pool<Sqlite>,
+    master_pubkey: &str,
+    enabled: bool,
+) -> Result<LinkStatus, MostroError> {
+    let updated = db::set_notifications_enabled(pool, master_pubkey, enabled).await?;
+    if !updated {
+        return Ok(LinkStatus::absent());
+    }
+    status(pool, master_pubkey).await
 }
 
 /// Removes the link and stops its poll lane.

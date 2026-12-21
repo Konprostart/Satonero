@@ -109,6 +109,12 @@ where
         if link.state != "linked" {
             continue;
         }
+        // The user's own switch: a linked bot with notifications turned off
+        // must not receive trade events. The token and chat_id stay stored,
+        // so turning it back on delivers again with no new pairing.
+        if !link.notifications_enabled {
+            continue;
+        }
         let Some(chat_id) = link.chat_id else {
             continue;
         };
@@ -197,7 +203,8 @@ mod tests {
                 linked_at INTEGER,
                 created_at INTEGER NOT NULL,
                 pairing_hash TEXT,
-                pairing_expires INTEGER
+                pairing_expires INTEGER,
+                notifications_enabled INTEGER NOT NULL DEFAULT 1
             )",
         )
         .execute(&pool)
@@ -353,5 +360,103 @@ mod tests {
         .unwrap();
         assert_eq!(retried, 1);
         assert_eq!(calls.lock().unwrap().last().copied(), Some(1001));
+    }
+
+    #[tokio::test]
+    async fn notifications_off_skips_only_that_user() {
+        let (pool, keys) = setup().await;
+        // Buyer turned notifications off; seller left them on.
+        assert!(db::set_notifications_enabled(&pool, "buyer", false)
+            .await
+            .unwrap());
+        let calls: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_for_send = calls.clone();
+        let sent = notify_order_with(
+            &pool,
+            &keys,
+            "order-1",
+            TradeEvent::NewOrder,
+            move |_token, chat_id, _text| {
+                let calls = calls_for_send.clone();
+                async move {
+                    calls.lock().unwrap().push(chat_id);
+                    Ok::<(), api::TelegramError>(())
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(sent, 1);
+        assert_eq!(calls.lock().unwrap().clone(), vec![1002]);
+        // The disabled link still exists with its token and chat_id intact.
+        let buyer = db::get_link(&pool, "buyer").await.unwrap().unwrap();
+        assert!(!buyer.notifications_enabled);
+        assert_eq!(buyer.chat_id, Some(1001));
+        assert_eq!(buyer.state, "linked");
+    }
+
+    #[tokio::test]
+    async fn re_enabling_delivers_again_with_no_new_pairing() {
+        let (pool, keys) = setup().await;
+        assert!(db::set_notifications_enabled(&pool, "buyer", false)
+            .await
+            .unwrap());
+        assert!(db::set_notifications_enabled(&pool, "buyer", true)
+            .await
+            .unwrap());
+
+        // No /start, no connect: the same bound chat receives the next event.
+        let calls: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_for_send = calls.clone();
+        let sent = notify_order_with(
+            &pool,
+            &keys,
+            "order-1",
+            TradeEvent::NewOrder,
+            move |_token, chat_id, _text| {
+                let calls = calls_for_send.clone();
+                async move {
+                    calls.lock().unwrap().push(chat_id);
+                    Ok::<(), api::TelegramError>(())
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut delivered = calls.lock().unwrap().clone();
+        delivered.sort_unstable();
+        assert_eq!(sent, 2);
+        assert_eq!(delivered, vec![1001, 1002]);
+    }
+
+    #[tokio::test]
+    async fn all_disabled_sends_nothing_and_never_fails() {
+        let (pool, keys) = setup().await;
+        for who in ["buyer", "seller"] {
+            assert!(db::set_notifications_enabled(&pool, who, false)
+                .await
+                .unwrap());
+        }
+        let calls: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_for_send = calls.clone();
+        let sent = notify_order_with(
+            &pool,
+            &keys,
+            "order-1",
+            TradeEvent::Dispute,
+            move |_token, chat_id, _text| {
+                let calls = calls_for_send.clone();
+                async move {
+                    calls.lock().unwrap().push(chat_id);
+                    Ok::<(), api::TelegramError>(())
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent, 0);
+        assert!(calls.lock().unwrap().is_empty());
     }
 }
