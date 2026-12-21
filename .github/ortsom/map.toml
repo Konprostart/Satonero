@@ -153,3 +153,8 @@ uncovered = "no ortsom scenario yet (the stack pays bolt11 invoices, never LNURL
 name = "stage A DM diagnostic"
 paths = ["src/bin/stagea_dm_diag.rs"]
 uncovered = "standalone Stage A DM diagnostic helper; not part of mostrod or any Ortsom scenario"
+
+[[rule]]
+name = "telegram per-user bot notifications"
+paths = ["src/telegram/**"]
+uncovered = "no ortsom scenario yet (notifications are a side channel: they read finished trade state and never touch escrow, settlement or the trade state machine)"
