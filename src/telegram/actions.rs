@@ -188,10 +188,9 @@ mod tests {
 
     #[test]
     fn parses_connect_with_token() {
-        let req: Request = serde_json::from_str(
-            r#"{"satonero_telegram":"v1","op":"connect","token":"123:abc"}"#,
-        )
-        .unwrap();
+        let req: Request =
+            serde_json::from_str(r#"{"satonero_telegram":"v1","op":"connect","token":"123:abc"}"#)
+                .unwrap();
         assert_eq!(req.op, "connect");
         assert_eq!(req.token.as_deref(), Some("123:abc"));
     }

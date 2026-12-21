@@ -13,25 +13,19 @@ use nostr_sdk::prelude::{nip44, Keys};
 /// Seals `token` into a NIP-44 payload addressed to the node itself.
 pub fn encrypt(keys: &Keys, token: &str) -> Result<String, MostroError> {
     let me = keys.public_key();
-    nip44::encrypt(
-        keys.secret_key(),
-        &me,
-        token.as_bytes(),
-        nip44::Version::default(),
-    )
-    .map_err(|_| MostroInternalErr(ServiceError::IOError("telegram seal failed".into())))
+    nip44::encrypt(keys.secret_key(), &me, token, nip44::Version::default())
+        .map_err(|_| MostroInternalErr(ServiceError::IOError("telegram seal failed".into())))
 }
 
 /// Reverses [`encrypt`].
 pub fn decrypt(keys: &Keys, payload: &str) -> Result<String, MostroError> {
     let me = keys.public_key();
-    let plain = nip44::decrypt(keys.secret_key(), &me, payload).map_err(|_| {
+    // `nip44::decrypt` already returns the plaintext String.
+    nip44::decrypt(keys.secret_key(), &me, payload).map_err(|_| {
         MostroInternalErr(ServiceError::IOError(
             "telegram token cannot be opened (node key changed?)".into(),
         ))
-    })?;
-    String::from_utf8(plain)
-        .map_err(|_| MostroInternalErr(ServiceError::IOError("telegram token not utf8".into())))
+    })
 }
 
 /// A bot token looks like `<digits>:<30+ url-safe chars>`. Rejecting

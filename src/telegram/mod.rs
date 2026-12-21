@@ -6,12 +6,14 @@
 //! pushes trade notifications. Nothing here touches the trading path: every
 //! entry point is best-effort and errors are logged, never propagated.
 
+pub mod actions;
 pub mod api;
 pub mod crypto;
 pub mod db;
 pub mod notify;
 pub mod poll;
 
+pub use actions::{handle as handle_dm, is_telegram_dm};
 pub use db::TelegramLink;
 pub use notify::TradeEvent;
 pub use poll::PollRegistry;
@@ -66,7 +68,9 @@ pub async fn connect(
     token: &str,
 ) -> Result<LinkStatus, MostroError> {
     if !crypto::looks_like_token(token) {
-        return Err(MostroCantDo(mostro_core::error::CantDoReason::InvalidToken));
+        return Err(MostroCantDo(
+            mostro_core::error::CantDoReason::InvalidParameters,
+        ));
     }
 
     // Prove the token is live before storing anything.
@@ -74,7 +78,9 @@ pub async fn connect(
         .await
         .map_err(|e| MostroInternalErr(ServiceError::IOError(format!("telegram getMe: {e}"))))?;
     if !me.is_bot {
-        return Err(MostroCantDo(mostro_core::error::CantDoReason::InvalidToken));
+        return Err(MostroCantDo(
+            mostro_core::error::CantDoReason::InvalidParameters,
+        ));
     }
 
     let sealed = crypto::encrypt(node_keys, token)?;

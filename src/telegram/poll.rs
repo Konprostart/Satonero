@@ -54,7 +54,7 @@ pub async fn run_poll_tick(
         }
 
         let pool = pool.clone();
-        let keys = *node_keys;
+        let keys = node_keys.clone();
         let registry = registry.clone();
         let bot_id = link.bot_id;
         tokio::spawn(async move {
@@ -71,7 +71,11 @@ pub async fn run_poll_tick(
 }
 
 /// Drives one bot until its link disappears.
-async fn poll_lane(pool: &Pool<Sqlite>, node_keys: &Keys, master_pubkey: &str) -> Result<(), MostroError> {
+async fn poll_lane(
+    pool: &Pool<Sqlite>,
+    node_keys: &Keys,
+    master_pubkey: &str,
+) -> Result<(), MostroError> {
     // A webhook set on the bot makes getUpdates answer 409, so clear it once
     // before the loop. This is what makes a freshly pasted token work.
     let mut backoff = Duration::from_secs(1);
@@ -97,7 +101,10 @@ async fn poll_lane(pool: &Pool<Sqlite>, node_keys: &Keys, master_pubkey: &str) -
         };
 
         if let Err(e) = api::delete_webhook(&token).await {
-            debug!("telegram: deleteWebhook for bot {} failed: {e}", link.bot_id);
+            debug!(
+                "telegram: deleteWebhook for bot {} failed: {e}",
+                link.bot_id
+            );
         }
 
         break;
@@ -125,22 +132,23 @@ async fn poll_lane(pool: &Pool<Sqlite>, node_keys: &Keys, master_pubkey: &str) -
                 for update in updates {
                     next_offset = next_offset.max(update.update_id + 1);
 
-                    let Some(message) = update.message else { continue };
+                    let Some(message) = update.message else {
+                        continue;
+                    };
                     // Private chats with the bot only; ignore groups/channels.
                     if message.chat.chat_type != "private" {
                         continue;
                     }
-                    let Some(text) = message.text.as_deref() else { continue };
+                    let Some(text) = message.text.as_deref() else {
+                        continue;
+                    };
                     if api::parse_start(text).is_none() {
                         continue;
                     }
 
                     match db::bind_chat(pool, master_pubkey, message.chat.id, next_offset).await {
                         Ok(true) => {
-                            info!(
-                                "telegram: bot {} bound to a chat after /start",
-                                link.bot_id
-                            );
+                            info!("telegram: bot {} bound to a chat after /start", link.bot_id);
                             let _ = api::send_message(
                                 &token,
                                 message.chat.id,

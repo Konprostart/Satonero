@@ -68,7 +68,7 @@ use crate::Result;
 use mostro_core::error::CantDoReason;
 use mostro_core::error::MostroError;
 use mostro_core::error::ServiceError;
-use mostro_core::message::{Action, Message};
+use mostro_core::message::{Action, Message, Payload};
 use mostro_core::transport::unwrap_incoming;
 use mostro_core::transport::UnwrappedMessage;
 use mostro_core::user::User;
@@ -770,34 +770,33 @@ async fn dispatch_cashu(
     }
 }
 
-
 /// Handles a `SendDm` whose body is a Telegram control message.
 ///
 /// Only `event.identity` (proven inside the ciphertext) authorises a token
 /// write. The reply is a normal DM back to the same identity and carries no
 /// token.
 async fn telegram_dm_action(ctx: &AppContext, event: &UnwrappedMessage) -> Result<()> {
-    let text = match event
-        .message
-        .get_inner_message_kind()
-        .get_payload()
-    {
+    let text = match event.message.get_inner_message_kind().get_payload() {
         Some(Payload::TextMessage(p)) => p.clone(),
         _ => return Err(MostroError::MostroCantDo(CantDoReason::InvalidTextMessage).into()),
     };
 
-    if !crate::telegram::actions::is_telegram_dm(&text) {
+    if !crate::telegram::is_telegram_dm(&text) {
         return Err(MostroError::MostroCantDo(CantDoReason::InvalidAction).into());
     }
 
     // The identity comes from the verified transport, never from `text`.
     let identity = event.identity.to_string();
-    let reply =
-        crate::telegram::actions::handle(ctx.pool(), ctx.keys(), &identity, &text).await?;
+    let reply = crate::telegram::handle_dm(ctx.pool(), ctx.keys(), &identity, &text).await?;
 
     // Answer on the same DM channel. A failed reply must not fail the action:
     // the token has already been stored (or refused) by this point.
-    let out = Message::new_dm(None, None, Action::SendDm, Some(Payload::TextMessage(reply)));
+    let out = Message::new_dm(
+        None,
+        None,
+        Action::SendDm,
+        Some(Payload::TextMessage(reply)),
+    );
     let payload = match out.as_json() {
         Ok(p) => p,
         Err(_) => return Ok(()),

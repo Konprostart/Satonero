@@ -120,7 +120,19 @@ async fn call<T: serde::de::DeserializeOwned>(
     };
 
     let status = response.status().as_u16();
-    let body: ApiEnvelope<T> = match response.json().await {
+    // Read the body as text and deserialize by hand: `Response::json::<T>()`
+    // requires `T: Default`, which the envelope type must not be forced to
+    // implement just to satisfy the encoder.
+    let raw = match response.text().await {
+        Ok(t) => t,
+        Err(_) => {
+            return Err(TelegramError {
+                status: Some(status),
+                description: "unreadable response".to_string(),
+            })
+        }
+    };
+    let body: ApiEnvelope<T> = match serde_json::from_str(&raw) {
         Ok(b) => b,
         Err(_) => {
             return Err(TelegramError {
