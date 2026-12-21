@@ -601,6 +601,11 @@ mod tests {
 
     #[tokio::test]
     async fn extract_lnurl_builds_wellknown_url_for_lightning_address() {
+        // `lnurl_scheme_allowed` permits plain HTTP to loopback only under the
+        // test-only host-policy flag. Hold the same guard as the other local
+        // LNURL tests so this test does not depend on another test's timing.
+        let _lock = AllowPrivateLnurlHostsGuard::lock_policy().await;
+        let _guard = AllowPrivateLnurlHostsGuard::enable();
         let extracted = extract_lnurl("alice@127.0.0.1")
             .await
             .expect("lightning address parses");

@@ -766,8 +766,10 @@ pub async fn send_dm(
 
     // Payer hashes and histories are identifiers that must stay inside the
     // encrypted channel; log the action only.
-    let logged_payload = if crate::app::payer::carries_payer_data(&message) {
-        "<payer-history payload redacted>"
+    let logged_payload = if crate::app::payer::carries_payer_data(&message)
+        || crate::telegram::must_redact_for_log(payload)
+    {
+        "<sensitive payload redacted>"
     } else {
         payload
     };

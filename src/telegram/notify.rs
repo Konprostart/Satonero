@@ -1,11 +1,12 @@
 //! Outbound Telegram notifications for trade events.
 //!
 //! Every send is gated twice: the user must have a linked `chat_id`, and the
-//! `(order_id, event)` pair must not already have been sent (see
-//! [`super::db::claim_notification`]). A Telegram failure releases the claim
-//! and is logged — it never propagates into the trading path.
+//! `(order_id, event, chat_id)` pair must not already have been sent (see
+//! [`super::db::claim_notification`]). A Telegram failure releases that
+//! recipient's claim and is logged — it never propagates into the trading path.
 
 use std::collections::HashSet;
+use std::future::Future;
 
 use mostro_core::error::MostroError::{self};
 use sqlx::{Pool, Sqlite};
@@ -64,6 +65,29 @@ pub async fn notify_order(
     order_id: &str,
     event: TradeEvent,
 ) -> Result<usize, MostroError> {
+    notify_order_with(
+        pool,
+        node_keys,
+        order_id,
+        event,
+        |token, chat_id, text| async move { api::send_message(&token, chat_id, &text).await },
+    )
+    .await
+}
+
+/// Core notification loop with an injectable sender seam for tests. Production
+/// passes `api::send_message`; tests pass a recorder without touching Telegram.
+async fn notify_order_with<F, Fut>(
+    pool: &Pool<Sqlite>,
+    node_keys: &nostr_sdk::prelude::Keys,
+    order_id: &str,
+    event: TradeEvent,
+    mut send: F,
+) -> Result<usize, MostroError>
+where
+    F: FnMut(String, i64, String) -> Fut,
+    Fut: Future<Output = Result<(), api::TelegramError>>,
+{
     let identities = db::identity_for_order(pool, order_id).await?;
     if identities.is_empty() {
         return Ok(0);
@@ -92,10 +116,12 @@ pub async fn notify_order(
             continue;
         }
 
-        // Claim first: whoever wins this insert is the only sender.
+        // Claim first: whoever wins this insert is the only sender for this
+        // recipient and event. A second participant has a different chat_id
+        // and therefore a different claim.
         match db::claim_notification(pool, order_id, event.key(), chat_id).await {
             Ok(true) => {}
-            Ok(false) => continue, // already delivered
+            Ok(false) => continue, // already delivered to this chat
             Err(e) => {
                 warn!("telegram: cannot claim notification for order {order_id}: {e}");
                 continue;
@@ -106,7 +132,7 @@ pub async fn notify_order(
             Ok(t) => t,
             Err(e) => {
                 warn!("telegram: cannot open token for order {order_id}: {e}");
-                let _ = db::release_notification(pool, order_id, event.key()).await;
+                let _ = db::release_notification(pool, order_id, event.key(), chat_id).await;
                 continue;
             }
         };
@@ -117,18 +143,215 @@ pub async fn notify_order(
             &order_id[..order_id.len().min(8)]
         );
 
-        match api::send_message(&token, chat_id, &text).await {
+        match send(token, chat_id, text).await {
             Ok(()) => {
                 sent += 1;
                 info!("telegram: {event:?} delivered for order {order_id}");
             }
             Err(e) => {
-                // Release so a later trade event on the same order can retry.
-                let _ = db::release_notification(pool, order_id, event.key()).await;
+                // Release only this recipient's claim so another participant's
+                // successful claim is not erased and a retry can still deliver.
+                let _ = db::release_notification(pool, order_id, event.key(), chat_id).await;
                 warn!("telegram: {event:?} not delivered for order {order_id}: {e}");
             }
         }
     }
 
     Ok(sent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+    use std::sync::{Arc, Mutex};
+
+    async fn setup() -> (Pool<Sqlite>, nostr_sdk::prelude::Keys) {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE orders (
+                id TEXT PRIMARY KEY,
+                master_buyer_pubkey TEXT,
+                master_seller_pubkey TEXT,
+                buyer_pubkey TEXT,
+                seller_pubkey TEXT
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TABLE telegram_link (
+                master_pubkey TEXT PRIMARY KEY,
+                bot_token_enc BLOB NOT NULL,
+                bot_username TEXT NOT NULL,
+                bot_id INTEGER NOT NULL,
+                chat_id INTEGER,
+                update_offset INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL DEFAULT 'pending',
+                generation INTEGER NOT NULL DEFAULT 1,
+                linked_at INTEGER,
+                created_at INTEGER NOT NULL,
+                pairing_hash TEXT,
+                pairing_expires INTEGER
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TABLE telegram_notification (
+                order_id TEXT NOT NULL,
+                event TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                sent_at INTEGER NOT NULL,
+                PRIMARY KEY (order_id, event, chat_id)
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO orders (id, master_buyer_pubkey, master_seller_pubkey, buyer_pubkey, seller_pubkey)
+             VALUES ('order-1', 'buyer', 'seller', 'buyer', 'seller')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let keys = nostr_sdk::prelude::Keys::generate();
+        let expires = chrono::Utc::now().timestamp() + 600;
+        for (identity, bot_id, chat_id) in [("buyer", 111, 1001_i64), ("seller", 222, 1002_i64)] {
+            let token = crypto::encrypt(&keys, &format!("{bot_id}:test-token")).unwrap();
+            db::upsert_link(
+                &pool,
+                identity,
+                &token,
+                &format!("bot{bot_id}"),
+                bot_id,
+                "hash",
+                expires,
+            )
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE telegram_link SET chat_id = ?2, state = 'linked', linked_at = ?3
+                 WHERE master_pubkey = ?1",
+            )
+            .bind(identity)
+            .bind(chat_id)
+            .bind(chrono::Utc::now().timestamp())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        (pool, keys)
+    }
+
+    #[tokio::test]
+    async fn both_linked_participants_get_the_event_once() {
+        let (pool, keys) = setup().await;
+        let calls: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let calls_for_send = calls.clone();
+        let sent = notify_order_with(
+            &pool,
+            &keys,
+            "order-1",
+            TradeEvent::FiatSent,
+            move |_token, chat_id, _text| {
+                let calls = calls_for_send.clone();
+                async move {
+                    calls.lock().unwrap().push(chat_id);
+                    Ok::<(), api::TelegramError>(())
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut delivered = calls.lock().unwrap().clone();
+        delivered.sort_unstable();
+        assert_eq!(sent, 2);
+        assert_eq!(delivered, vec![1001, 1002]);
+
+        // Replaying the same event must not produce a second message for
+        // either recipient.
+        let calls_for_replay = calls.clone();
+        let replayed = notify_order_with(
+            &pool,
+            &keys,
+            "order-1",
+            TradeEvent::FiatSent,
+            move |_token, chat_id, _text| {
+                let calls = calls_for_replay.clone();
+                async move {
+                    calls.lock().unwrap().push(chat_id);
+                    Ok::<(), api::TelegramError>(())
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(replayed, 0);
+        assert_eq!(calls.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_send_releases_only_that_recipients_claim() {
+        let (pool, keys) = setup().await;
+        let calls: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_for_send = calls.clone();
+        let sent = notify_order_with(
+            &pool,
+            &keys,
+            "order-1",
+            TradeEvent::Canceled,
+            move |_token, chat_id, _text| {
+                let calls = calls_for_send.clone();
+                async move {
+                    calls.lock().unwrap().push(chat_id);
+                    if chat_id == 1001 {
+                        Err(api::TelegramError {
+                            status: Some(500),
+                            description: "temporary".into(),
+                        })
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent, 1);
+        let mut delivered = calls.lock().unwrap().clone();
+        delivered.sort_unstable();
+        assert_eq!(delivered, vec![1001, 1002]);
+
+        // Buyer's failed claim was released; seller's successful claim stays.
+        // A retry delivers only to the buyer.
+        let calls_for_retry = calls.clone();
+        let retried = notify_order_with(
+            &pool,
+            &keys,
+            "order-1",
+            TradeEvent::Canceled,
+            move |_token, chat_id, _text| {
+                let calls = calls_for_retry.clone();
+                async move {
+                    calls.lock().unwrap().push(chat_id);
+                    Ok::<(), api::TelegramError>(())
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(retried, 1);
+        assert_eq!(calls.lock().unwrap().last().copied(), Some(1001));
+    }
 }

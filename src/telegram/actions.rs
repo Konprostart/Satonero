@@ -60,6 +60,10 @@ struct StatusPayload {
     bot_username: Option<String>,
     bot_id: Option<i64>,
     linked: bool,
+    /// One-time deep link carrying the pairing nonce. Only populated by the
+    /// `connect` response; status reads leave it absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_link: Option<String>,
 }
 
 /// True when `text` is a Telegram-control DM rather than a normal message.
@@ -181,6 +185,7 @@ impl From<telegram::LinkStatus> for StatusPayload {
             bot_username: s.bot_username,
             bot_id: s.bot_id,
             linked: s.linked,
+            start_link: s.start_link,
         }
     }
 }
@@ -213,5 +218,27 @@ mod tests {
         let body = error_body("connect", "invalid token");
         assert!(!body.contains("123:abc"));
         assert!(body.contains("\"ok\":false"));
+    }
+
+    #[test]
+    fn connect_response_carries_the_pairing_start_link() {
+        let start_link = "https://t.me/satonero_bot?start=abc123".to_string();
+        let response = Response {
+            satonero_telegram: VERSION,
+            ok: true,
+            op: "connect",
+            error: None,
+            status: Some(StatusPayload::from(telegram::LinkStatus {
+                state: "pending".into(),
+                bot_username: Some("satonero_bot".into()),
+                bot_id: Some(42),
+                linked: false,
+                start_link: Some(start_link.clone()),
+            })),
+        };
+        let body = serde_json::to_string(&response).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["status"]["start_link"], start_link);
+        assert!(!body.contains("token"));
     }
 }
