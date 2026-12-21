@@ -83,7 +83,14 @@ pub async fn upsert_link(
             update_offset = CASE
                               WHEN telegram_link.bot_id = excluded.bot_id
                               THEN telegram_link.update_offset
-                              ELSE 0 END",
+                              ELSE 0 END,
+            -- A different bot is a fresh connection and starts with
+            -- notifications on; re-saving the same bot keeps the user's
+            -- explicit toggle preference.
+            notifications_enabled = CASE
+                              WHEN telegram_link.bot_id = excluded.bot_id
+                              THEN telegram_link.notifications_enabled
+                              ELSE 1 END",
     )
     .bind(master_pubkey)
     .bind(token_enc)
@@ -824,5 +831,34 @@ mod tests {
             .await
             .unwrap());
         assert!(get_link(&pool, "nobody").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn reconnecting_same_bot_keeps_toggle_but_new_bot_starts_on() {
+        let pool = setup().await;
+        let c = connect(&pool, "alice", 111).await;
+        assert!(try_bind(&pool, "alice", &c.nonce, 5555).await);
+        assert!(set_notifications_enabled(&pool, "alice", false)
+            .await
+            .unwrap());
+
+        // Same bot re-saved: chat binding and the explicit off switch remain.
+        let _same_bot = connect(&pool, "alice", 111).await;
+        let same = get_link(&pool, "alice").await.unwrap().unwrap();
+        assert!(!same.notifications_enabled);
+        assert_eq!(same.chat_id, Some(5555));
+        assert_eq!(same.state, STATE_LINKED);
+
+        // A different bot is a fresh connection: old chat is cleared and
+        // notifications start enabled until the new chat pairs.
+        let other = connect(&pool, "alice", 222).await;
+        let fresh = get_link(&pool, "alice").await.unwrap().unwrap();
+        assert!(fresh.notifications_enabled);
+        assert_eq!(fresh.chat_id, None);
+        assert_eq!(fresh.state, STATE_PENDING);
+        assert!(try_bind(&pool, "alice", &other.nonce, 6666).await);
+        let linked = get_link(&pool, "alice").await.unwrap().unwrap();
+        assert_eq!(linked.chat_id, Some(6666));
+        assert_eq!(linked.state, STATE_LINKED);
     }
 }

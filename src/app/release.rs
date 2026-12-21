@@ -1891,18 +1891,14 @@ async fn payment_success(
 
     // Telegram: a completed trade is the event users most want on their
     // phone. Best-effort by design — `notify_order` claims an idempotency row
-    // per (order, event) and swallows its own failures, so it can never
-    // duplicate a message or fail the settlement below.
-    if let Err(e) = crate::telegram::notify::notify_order(
+    // per (order, event, chat) and runs off the trade path, so it can never
+    // delay settlement, duplicate a message, or fail the buyer's notices.
+    crate::telegram::notify::spawn_notify_order(
         pool,
         my_keys,
-        &order_updated.id.to_string(),
+        order_updated.id.to_string(),
         crate::telegram::TradeEvent::Success,
-    )
-    .await
-    {
-        tracing::warn!("telegram: success notification skipped: {e}");
-    }
+    );
 
     // Committed by us — notify the buyer now.
     enqueue_order_msg(

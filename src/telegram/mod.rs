@@ -131,24 +131,37 @@ pub async fn connect(
     )
     .await?;
 
+    // Report the persisted row rather than assuming a fresh link. Re-saving
+    // the same bot keeps its existing chat binding and the user's explicit
+    // notifications toggle, while a different bot starts pending and on.
+    let row = db::get_link(pool, master_pubkey).await?.ok_or_else(|| {
+        MostroInternalErr(ServiceError::DbAccessError(
+            "telegram link missing after upsert".into(),
+        ))
+    })?;
+    let linked = row.chat_id.is_some() && row.state == db::STATE_LINKED;
+
     // `t.me/<bot>?start=<nonce>`: the user opening this in Telegram makes
     // their `/start` carry the nonce, which is what proves they are the one
-    // who holds the token.
-    let start_link = format!(
-        "https://t.me/{}?start={}",
-        username.trim_start_matches('@'),
-        challenge.nonce
-    );
+    // who holds the token. Once the chat is already linked no new pairing
+    // link is needed.
+    let start_link = if linked {
+        None
+    } else {
+        Some(format!(
+            "https://t.me/{}?start={}",
+            username.trim_start_matches('@'),
+            challenge.nonce
+        ))
+    };
 
     Ok(LinkStatus {
-        state: "pending".to_string(),
-        bot_username: me.username,
-        bot_id: Some(me.id),
-        linked: false,
-        start_link: Some(start_link),
-        // A fresh connect starts with notifications on, matching both the
-        // migration default and what the app switch expects to show.
-        notifications_enabled: true,
+        state: row.state,
+        bot_username: Some(row.bot_username),
+        bot_id: Some(row.bot_id),
+        linked,
+        start_link,
+        notifications_enabled: row.notifications_enabled,
     })
 }
 

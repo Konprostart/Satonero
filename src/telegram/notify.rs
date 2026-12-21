@@ -75,6 +75,29 @@ pub async fn notify_order(
     .await
 }
 
+/// Schedules a best-effort notification pass without delaying the trade
+/// handler that emitted the event.
+///
+/// Telegram calls can take up to the HTTP timeout per recipient; awaiting
+/// them from a trading path would let a Telegram outage slow or block trades.
+/// The spawned task logs every failure and never propagates an error into
+/// trading.
+pub fn spawn_notify_order(
+    pool: &Pool<Sqlite>,
+    node_keys: &nostr_sdk::prelude::Keys,
+    order_id: impl Into<String>,
+    event: TradeEvent,
+) {
+    let pool = pool.clone();
+    let node_keys = node_keys.clone();
+    let order_id = order_id.into();
+    tokio::spawn(async move {
+        if let Err(e) = notify_order(&pool, &node_keys, &order_id, event).await {
+            warn!("telegram: notification skipped for order {order_id}: {e}");
+        }
+    });
+}
+
 /// Core notification loop with an injectable sender seam for tests. Production
 /// passes `api::send_message`; tests pass a recorder without touching Telegram.
 async fn notify_order_with<F, Fut>(

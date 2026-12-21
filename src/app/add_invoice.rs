@@ -198,17 +198,14 @@ pub async fn add_invoice_action<L: CancelLightning + Send + ?Sized>(
 
         // Telegram: the trade is live and both parties must now act (seller
         // waits for fiat, buyer pays). Sent once per order thanks to the
-        // (order, event) dedupe row, and never able to fail the activation.
-        if let Err(e) = crate::telegram::notify::notify_order(
+        // (order, event, chat) dedupe row, and dispatched off the trade path
+        // so a Telegram outage can never delay or fail activation.
+        crate::telegram::notify::spawn_notify_order(
             pool,
             my_keys,
-            &active_order.id.to_string(),
+            active_order.id.to_string(),
             crate::telegram::TradeEvent::Taken,
-        )
-        .await
-        {
-            tracing::warn!("telegram: activation notification skipped: {e}");
-        }
+        );
 
         // We send a confirmation message to seller
         let mut seller_order = SmallOrder::from(active_order.clone());
