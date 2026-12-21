@@ -13,7 +13,6 @@
 //! cannot both win.
 
 use bitcoin::hashes::{sha256, Hash};
-use mostro_core::error::MostroError;
 use rand::{thread_rng, RngCore};
 
 /// How long a minted challenge stays valid.
