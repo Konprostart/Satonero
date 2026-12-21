@@ -253,7 +253,7 @@ async fn handle_message_action_no_ln(
         // transport already verified inside the ciphertext — the JSON body
         // never decides who is talking. A DM that is not a Telegram control
         // message is refused here rather than silently swallowed.
-        Action::SendDm => telegram_dm_action(ctx, event).await.map_err(|e| e.into()),
+        Action::SendDm => telegram_dm_action(ctx, event).await,
 
         // Dispute and rating actions
         Action::Dispute => dispute_action(ctx, msg, event, my_keys)

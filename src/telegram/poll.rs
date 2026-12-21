@@ -80,34 +80,32 @@ async fn poll_lane(
     // before the loop. This is what makes a freshly pasted token work.
     let mut backoff = Duration::from_secs(1);
 
-    loop {
-        let link = match db::get_link(pool, master_pubkey).await? {
-            Some(l) if l.state != "disabled" => l,
-            _ => {
-                info!("telegram: link gone for {master_pubkey}, lane stopping");
-                return Ok(());
-            }
-        };
+    // Clear any webhook first: getUpdates answers 409 while one is set, which
+    // is the usual reason a freshly pasted token appears to do nothing.
+    let link = match db::get_link(pool, master_pubkey).await? {
+        Some(l) if l.state != "disabled" => l,
+        _ => {
+            info!("telegram: link gone for {master_pubkey}, lane stopping");
+            return Ok(());
+        }
+    };
 
-        let token = match crypto::decrypt(node_keys, &link.bot_token_enc) {
-            Ok(t) => t,
-            Err(e) => {
-                warn!(
-                    "telegram: cannot open token for bot {}: {e}; disabling lane",
-                    link.bot_id
-                );
-                return Ok(());
-            }
-        };
-
-        if let Err(e) = api::delete_webhook(&token).await {
-            debug!(
-                "telegram: deleteWebhook for bot {} failed: {e}",
+    let token = match crypto::decrypt(node_keys, &link.bot_token_enc) {
+        Ok(t) => t,
+        Err(e) => {
+            warn!(
+                "telegram: cannot open token for bot {}: {e}; disabling lane",
                 link.bot_id
             );
+            return Ok(());
         }
+    };
 
-        break;
+    if let Err(e) = api::delete_webhook(&token).await {
+        debug!(
+            "telegram: deleteWebhook for bot {} failed: {e}",
+            link.bot_id
+        );
     }
 
     // Steady state: long-poll forever, advancing the stored offset.
