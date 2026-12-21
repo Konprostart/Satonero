@@ -70,6 +70,13 @@ impl LinkStatus {
     }
 }
 
+/// True when a serialized DM payload may carry a Telegram control secret
+/// (a bot token or the single-use pairing nonce) and must be redacted from
+/// logs.
+pub fn must_redact_for_log(payload: &str) -> bool {
+    payload.contains("satonero_telegram") || payload.contains("start_link")
+}
+
 /// Validates a token, stores it sealed, and reports the bot identity.
 pub async fn connect(
     pool: &Pool<Sqlite>,
@@ -149,4 +156,20 @@ pub async fn status(pool: &Pool<Sqlite>, master_pubkey: &str) -> Result<LinkStat
 /// Removes the link and stops its poll lane.
 pub async fn disconnect(pool: &Pool<Sqlite>, master_pubkey: &str) -> Result<bool, MostroError> {
     db::delete_link(pool, master_pubkey).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn telegram_control_payloads_are_redacted() {
+        assert!(must_redact_for_log(
+            r#"{"satonero_telegram":"v1","op":"status"}"#
+        ));
+        assert!(must_redact_for_log(
+            r#"{"start_link":"https://t.me/bot?start=nonce"}"#
+        ));
+        assert!(!must_redact_for_log(r#"{"hello":"world"}"#));
+    }
 }

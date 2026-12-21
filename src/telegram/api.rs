@@ -73,6 +73,13 @@ pub struct TelegramError {
     pub description: String,
 }
 
+/// Telegram rejected the bot credentials, or the bot was revoked/blocked.
+/// Retrying getUpdates with the same token cannot recover; the poll lane must
+/// stop and record the error state instead of spinning forever.
+pub fn is_auth_error(e: &TelegramError) -> bool {
+    matches!(e.status, Some(401) | Some(403))
+}
+
 impl std::fmt::Display for TelegramError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.status {
@@ -241,5 +248,21 @@ mod tests {
         let rendered = format!("{e}");
         assert!(rendered.contains("401"));
         assert!(!rendered.contains("bot"));
+    }
+
+    #[test]
+    fn auth_errors_are_classified_for_polling() {
+        for status in [Some(401), Some(403)] {
+            assert!(is_auth_error(&TelegramError {
+                status,
+                description: "Unauthorized".into(),
+            }));
+        }
+        for status in [None, Some(400), Some(409), Some(429), Some(500)] {
+            assert!(!is_auth_error(&TelegramError {
+                status,
+                description: "retryable".into(),
+            }));
+        }
     }
 }

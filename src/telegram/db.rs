@@ -7,6 +7,12 @@ use mostro_core::error::MostroError::{self, *};
 use mostro_core::error::ServiceError;
 use sqlx::{Pool, Sqlite};
 
+/// Pollable link states. An `error` row is kept for the user to see, but it no
+/// longer gets a poll lane or a new attempt with a token Telegram rejected.
+pub const STATE_PENDING: &str = "pending";
+pub const STATE_LINKED: &str = "linked";
+pub const STATE_ERROR: &str = "error";
+
 /// One user's linked bot.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct TelegramLink {
@@ -171,19 +177,58 @@ pub async fn consume_pairing_and_bind(
     Ok(res.rows_affected() == 1)
 }
 
-/// Advances the poll offset without changing the link state.
+/// Advances the poll offset only for the exact bot generation that fetched
+/// the updates. A lane replaced by a newer token must not overwrite the new
+/// lane's offset. Returns `false` when the row is gone, disabled/error, or
+/// belongs to another generation.
 pub async fn set_offset(
     pool: &Pool<Sqlite>,
     master_pubkey: &str,
+    bot_id: i64,
+    generation: i64,
     update_offset: i64,
-) -> Result<(), MostroError> {
-    sqlx::query("UPDATE telegram_link SET update_offset = ?2 WHERE master_pubkey = ?1")
-        .bind(master_pubkey)
-        .bind(update_offset)
-        .execute(pool)
-        .await
-        .map_err(db_err)?;
-    Ok(())
+) -> Result<bool, MostroError> {
+    let res = sqlx::query(
+        "UPDATE telegram_link
+         SET update_offset = ?4
+         WHERE master_pubkey = ?1
+           AND bot_id = ?2
+           AND generation = ?3
+           AND state IN ('pending', 'linked')",
+    )
+    .bind(master_pubkey)
+    .bind(bot_id)
+    .bind(generation)
+    .bind(update_offset)
+    .execute(pool)
+    .await
+    .map_err(db_err)?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// Marks the current generation's link as failed after Telegram rejects its
+/// token (401/403) or polling cannot be established. The row is retained for
+/// status/diagnostics, its one-time challenge is cleared, and `polls_pending`
+/// stops selecting it.
+pub async fn mark_link_error(
+    pool: &Pool<Sqlite>,
+    master_pubkey: &str,
+    generation: i64,
+) -> Result<bool, MostroError> {
+    let res = sqlx::query(
+        "UPDATE telegram_link
+         SET state = 'error',
+             pairing_hash = NULL,
+             pairing_expires = NULL
+         WHERE master_pubkey = ?1
+           AND generation = ?2",
+    )
+    .bind(master_pubkey)
+    .bind(generation)
+    .execute(pool)
+    .await
+    .map_err(db_err)?;
+    Ok(res.rows_affected() == 1)
 }
 
 /// Removes a user's bot entirely.
@@ -222,18 +267,25 @@ pub async fn claim_notification(
     Ok(res.rows_affected() > 0)
 }
 
-/// Releases a claim that failed to send, so a retry can deliver it.
+/// Releases a claim that failed to send, so a retry can deliver it. The
+/// claim is per recipient: releasing one participant's failed send must not
+/// erase the other participant's successful claim for the same trade event.
 pub async fn release_notification(
     pool: &Pool<Sqlite>,
     order_id: &str,
     event: &str,
+    chat_id: i64,
 ) -> Result<(), MostroError> {
-    sqlx::query("DELETE FROM telegram_notification WHERE order_id = ?1 AND event = ?2")
-        .bind(order_id)
-        .bind(event)
-        .execute(pool)
-        .await
-        .map_err(db_err)?;
+    sqlx::query(
+        "DELETE FROM telegram_notification
+         WHERE order_id = ?1 AND event = ?2 AND chat_id = ?3",
+    )
+    .bind(order_id)
+    .bind(event)
+    .bind(chat_id)
+    .execute(pool)
+    .await
+    .map_err(db_err)?;
     Ok(())
 }
 
@@ -281,7 +333,8 @@ pub async fn identity_for_order(
 mod tests {
     use super::*;
     use crate::telegram::pairing;
-    use sqlx::sqlite::SqlitePoolOptions;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::time::Duration;
 
     /// Same shape as the two migrations, in one in-memory database, so the
     /// pairing rules are tested without touching the node's own schema.
@@ -571,5 +624,133 @@ mod tests {
         assert!(!payload.contains(&c.nonce));
         assert!(!payload.contains("token"));
         assert!(!payload.contains("sealed"));
+    }
+
+    #[tokio::test]
+    async fn stale_generation_cannot_update_the_offset() {
+        let pool = setup().await;
+        let _ = connect(&pool, "alice", 111).await;
+        let old_generation = generation_of(&pool, "alice").await;
+        assert!(set_offset(&pool, "alice", 111, old_generation, 7)
+            .await
+            .unwrap());
+
+        // A reconnect bumps generation and replaces the bot.
+        let _ = connect(&pool, "alice", 111).await;
+        let new_generation = generation_of(&pool, "alice").await;
+        assert_ne!(old_generation, new_generation);
+
+        // The old lane still holds old_generation and must not write.
+        assert!(!set_offset(&pool, "alice", 111, old_generation, 99)
+            .await
+            .unwrap());
+        assert_eq!(
+            get_link(&pool, "alice")
+                .await
+                .unwrap()
+                .unwrap()
+                .update_offset,
+            7
+        );
+
+        // The current generation may advance it.
+        assert!(set_offset(&pool, "alice", 111, new_generation, 99)
+            .await
+            .unwrap());
+        assert_eq!(
+            get_link(&pool, "alice")
+                .await
+                .unwrap()
+                .unwrap()
+                .update_offset,
+            99
+        );
+    }
+
+    #[tokio::test]
+    async fn marking_error_stops_polling() {
+        let pool = setup().await;
+        let c = connect(&pool, "alice", 111).await;
+        let generation = generation_of(&pool, "alice").await;
+
+        assert!(mark_link_error(&pool, "alice", generation).await.unwrap());
+        let link = get_link(&pool, "alice").await.unwrap().unwrap();
+        assert_eq!(link.state, STATE_ERROR);
+        assert!(link.pairing_hash.is_none());
+        assert!(link.pairing_expires.is_none());
+        assert!(polls_pending(&pool).await.unwrap().is_empty());
+        assert!(!try_bind(&pool, "alice", &c.nonce, 5555).await);
+    }
+
+    #[tokio::test]
+    async fn two_concurrent_starts_on_file_db_have_one_winner() {
+        let path = std::env::temp_dir().join(format!(
+            "mostro-telegram-racing-{}-{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(options)
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"
+            CREATE TABLE telegram_link (
+                master_pubkey TEXT PRIMARY KEY,
+                bot_token_enc BLOB NOT NULL,
+                bot_username TEXT NOT NULL,
+                bot_id INTEGER NOT NULL,
+                chat_id INTEGER,
+                update_offset INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL DEFAULT 'pending',
+                generation INTEGER NOT NULL DEFAULT 1,
+                linked_at INTEGER,
+                created_at INTEGER NOT NULL,
+                pairing_hash TEXT,
+                pairing_expires INTEGER
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let c = connect(&pool, "alice", 111).await;
+        let hash = c.hash.clone();
+        let (first, second) = tokio::join!(
+            consume_pairing_and_bind(&pool, &hash, 111, 1, 5555, 1),
+            consume_pairing_and_bind(&pool, &hash, 111, 1, 6666, 1),
+        );
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert!(first ^ second, "exactly one concurrent /start may win");
+        let chat = chat_of(&pool, "alice").await.unwrap();
+        assert!(chat == 5555 || chat == 6666);
+        assert!(get_link(&pool, "alice")
+            .await
+            .unwrap()
+            .unwrap()
+            .pairing_hash
+            .is_none());
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn disconnect_removes_the_poll_row() {
+        let pool = setup().await;
+        let _ = connect(&pool, "alice", 111).await;
+        let generation = generation_of(&pool, "alice").await;
+
+        assert!(delete_link(&pool, "alice").await.unwrap());
+        assert!(get_link(&pool, "alice").await.unwrap().is_none());
+        assert!(polls_pending(&pool).await.unwrap().is_empty());
+        assert!(!set_offset(&pool, "alice", 111, generation, 42)
+            .await
+            .unwrap());
     }
 }
