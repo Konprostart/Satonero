@@ -153,13 +153,39 @@ async fn poll_lane(
                     let Some(text) = message.text.as_deref() else {
                         continue;
                     };
-                    if api::parse_start(text).is_none() {
+                    // The deep link carries the pairing nonce; a bare `/start`
+                    // proves nothing, so it is ignored rather than allowed to
+                    // claim the bot.
+                    let Some(payload) = api::parse_start(text) else {
+                        continue;
+                    };
+                    let payload = payload.trim();
+                    if !crate::telegram::pairing::looks_like_nonce(payload) {
+                        // Bare `/start`, a stray payload, or someone else's
+                        // command: nothing to bind.
                         continue;
                     }
 
-                    match db::bind_chat(pool, master_pubkey, message.chat.id, next_offset).await {
+                    // Only a nonce we minted and have not used yet binds. The
+                    // hash, bot, generation and expiry are all checked inside
+                    // this one statement, and it clears the challenge, so two
+                    // racing `/start`s cannot both win.
+                    let hash = crate::telegram::pairing::hash_nonce(payload);
+                    match db::consume_pairing_and_bind(
+                        pool,
+                        &hash,
+                        link.bot_id,
+                        generation,
+                        message.chat.id,
+                        next_offset,
+                    )
+                    .await
+                    {
                         Ok(true) => {
-                            info!("telegram: bot {} bound to a chat after /start", link.bot_id);
+                            info!(
+                                "telegram: bot {} paired to a chat (generation {generation})",
+                                link.bot_id
+                            );
                             let _ = api::send_message(
                                 &token,
                                 message.chat.id,
@@ -167,8 +193,13 @@ async fn poll_lane(
                             )
                             .await;
                         }
-                        Ok(false) => {}
-                        Err(e) => warn!("telegram: bind failed: {e}"),
+                        Ok(false) => {
+                            // Wrong, expired, already-used or stale-generation
+                            // nonce. Say nothing: answering would confirm to a
+                            // prober that the bot exists and is unclaimed.
+                            debug!("telegram: bot {} rejected a /start payload", link.bot_id);
+                        }
+                        Err(e) => warn!("telegram: pairing failed: {e}"),
                     }
                 }
 

@@ -20,6 +20,10 @@ pub struct TelegramLink {
     pub linked_at: Option<i64>,
     /// Bumped on every connect; a poll lane stops when this changes.
     pub generation: i64,
+    /// SHA-256 of the live `/start` nonce, or NULL when there is none.
+    pub pairing_hash: Option<String>,
+    /// Absolute expiry for `pairing_hash`, in unix seconds.
+    pub pairing_expires: Option<i64>,
 }
 
 fn db_err<E: std::fmt::Display>(e: E) -> MostroError {
@@ -35,15 +39,22 @@ pub async fn upsert_link(
     token_enc: &str,
     bot_username: &str,
     bot_id: i64,
+    pairing_hash: &str,
+    pairing_expires: i64,
 ) -> Result<(), MostroError> {
     let now = chrono::Utc::now().timestamp();
     sqlx::query(
         "INSERT INTO telegram_link
             (master_pubkey, bot_token_enc, bot_username, bot_id, chat_id,
-             update_offset, state, linked_at, created_at, generation)
-         VALUES (?1, ?2, ?3, ?4, NULL, 0, 'pending', NULL, ?5, 1)
+             update_offset, state, linked_at, created_at, generation,
+             pairing_hash, pairing_expires)
+         VALUES (?1, ?2, ?3, ?4, NULL, 0, 'pending', NULL, ?5, 1, ?6, ?7)
          ON CONFLICT(master_pubkey) DO UPDATE SET
             generation    = telegram_link.generation + 1,
+            -- A new connect always mints a new challenge; the previous one
+            -- stops being valid the moment this row is written.
+            pairing_hash    = excluded.pairing_hash,
+            pairing_expires = excluded.pairing_expires,
             bot_token_enc = excluded.bot_token_enc,
             bot_username  = excluded.bot_username,
             bot_id        = excluded.bot_id,
@@ -70,6 +81,8 @@ pub async fn upsert_link(
     .bind(bot_username)
     .bind(bot_id)
     .bind(now)
+    .bind(pairing_hash)
+    .bind(pairing_expires)
     .execute(pool)
     .await
     .map_err(db_err)?;
@@ -83,7 +96,8 @@ pub async fn get_link(
 ) -> Result<Option<TelegramLink>, MostroError> {
     sqlx::query_as::<_, TelegramLink>(
         "SELECT master_pubkey, bot_token_enc, bot_username, bot_id, chat_id,
-                update_offset, state, linked_at, generation
+                update_offset, state, linked_at, generation,
+                pairing_hash, pairing_expires
          FROM telegram_link WHERE master_pubkey = ?1",
     )
     .bind(master_pubkey)
@@ -97,7 +111,8 @@ pub async fn get_link(
 pub async fn polls_pending(pool: &Pool<Sqlite>) -> Result<Vec<TelegramLink>, MostroError> {
     sqlx::query_as::<_, TelegramLink>(
         "SELECT master_pubkey, bot_token_enc, bot_username, bot_id, chat_id,
-                update_offset, state, linked_at, generation
+                update_offset, state, linked_at, generation,
+                pairing_hash, pairing_expires
          FROM telegram_link WHERE state IN ('pending', 'linked')",
     )
     .fetch_all(pool)
@@ -105,27 +120,55 @@ pub async fn polls_pending(pool: &Pool<Sqlite>) -> Result<Vec<TelegramLink>, Mos
     .map_err(db_err)
 }
 
-/// Binds `/start`'s `chat_id` to the user and records the consumed offset.
-pub async fn bind_chat(
+/// Consumes a pairing challenge and binds the chat it proves.
+///
+/// This is the only path that may set a `chat_id`, and it succeeds only when
+/// every condition holds in one statement:
+///
+/// - the stored `pairing_hash` equals the hash of the nonce the user sent,
+/// - that challenge has not expired,
+/// - the row still belongs to `bot_id`, so a nonce minted for one bot cannot
+///   pair another,
+/// - the row is at the `generation` the caller observed, so a token swap or a
+///   newer `connect` invalidates every outstanding challenge.
+///
+/// The challenge is cleared in the same UPDATE, so a nonce is consumed exactly
+/// once: a replay, or a second `/start` racing the first, matches zero rows.
+/// Returns `true` only for the single caller that won.
+pub async fn consume_pairing_and_bind(
     pool: &Pool<Sqlite>,
-    master_pubkey: &str,
+    pairing_hash: &str,
+    bot_id: i64,
+    generation: i64,
     chat_id: i64,
     update_offset: i64,
 ) -> Result<bool, MostroError> {
     let now = chrono::Utc::now().timestamp();
     let res = sqlx::query(
         "UPDATE telegram_link
-         SET chat_id = ?2, state = 'linked', linked_at = ?3, update_offset = ?4
-         WHERE master_pubkey = ?1",
+         SET chat_id = ?5,
+             state = 'linked',
+             linked_at = ?6,
+             update_offset = ?7,
+             pairing_hash = NULL,
+             pairing_expires = NULL
+         WHERE pairing_hash = ?1
+           AND bot_id = ?2
+           AND generation = ?3
+           AND pairing_expires IS NOT NULL
+           AND pairing_expires > ?4",
     )
-    .bind(master_pubkey)
+    .bind(pairing_hash)
+    .bind(bot_id)
+    .bind(generation)
+    .bind(now)
     .bind(chat_id)
     .bind(now)
     .bind(update_offset)
     .execute(pool)
     .await
     .map_err(db_err)?;
-    Ok(res.rows_affected() > 0)
+    Ok(res.rows_affected() == 1)
 }
 
 /// Advances the poll offset without changing the link state.
@@ -232,4 +275,297 @@ pub async fn identity_for_order(
     .into_iter()
     .flatten()
     .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::telegram::pairing;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    /// Same shape as the two migrations, in one in-memory database, so the
+    /// pairing rules are tested without touching the node's own schema.
+    async fn setup() -> Pool<Sqlite> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"
+            CREATE TABLE telegram_link (
+                master_pubkey TEXT PRIMARY KEY,
+                bot_token_enc BLOB NOT NULL,
+                bot_username TEXT NOT NULL,
+                bot_id INTEGER NOT NULL,
+                chat_id INTEGER,
+                update_offset INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL DEFAULT 'pending',
+                generation INTEGER NOT NULL DEFAULT 1,
+                linked_at INTEGER,
+                created_at INTEGER NOT NULL,
+                pairing_hash TEXT,
+                pairing_expires INTEGER
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool
+    }
+
+    /// Connect: mint a challenge for `user`'s bot and store only its hash.
+    async fn connect(pool: &Pool<Sqlite>, user: &str, bot_id: i64) -> pairing::Challenge {
+        let challenge = pairing::mint();
+        let exp = pairing::expires_at(chrono::Utc::now().timestamp());
+        upsert_link(
+            pool,
+            user,
+            "sealed",
+            &format!("bot{bot_id}"),
+            bot_id,
+            &challenge.hash,
+            exp,
+        )
+        .await
+        .unwrap();
+        challenge
+    }
+
+    async fn generation_of(pool: &Pool<Sqlite>, user: &str) -> i64 {
+        get_link(pool, user).await.unwrap().unwrap().generation
+    }
+
+    async fn chat_of(pool: &Pool<Sqlite>, user: &str) -> Option<i64> {
+        get_link(pool, user).await.unwrap().unwrap().chat_id
+    }
+
+    async fn try_bind(pool: &Pool<Sqlite>, user: &str, nonce: &str, chat: i64) -> bool {
+        let link = get_link(pool, user).await.unwrap().unwrap();
+        consume_pairing_and_bind(
+            pool,
+            &pairing::hash_nonce(nonce),
+            link.bot_id,
+            link.generation,
+            chat,
+            1,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// 1. The nonce we handed to the app pairs the chat that sent it.
+    #[tokio::test]
+    async fn a_valid_nonce_binds_the_originating_chat() {
+        let pool = setup().await;
+        let c = connect(&pool, "alice", 111).await;
+
+        assert!(try_bind(&pool, "alice", &c.nonce, 5555).await);
+        assert_eq!(chat_of(&pool, "alice").await, Some(5555));
+        assert_eq!(
+            get_link(&pool, "alice").await.unwrap().unwrap().state,
+            "linked"
+        );
+    }
+
+    /// 2. A bare `/start` has no payload, so it never reaches the binder; the
+    ///    poll loop demands a nonce shape. Nothing binds.
+    #[tokio::test]
+    async fn a_bare_start_cannot_bind() {
+        let pool = setup().await;
+        connect(&pool, "alice", 111).await;
+
+        // `parse_start("/start")` yields an empty payload.
+        assert!(!pairing::looks_like_nonce(""));
+        // Even if a caller forced it through, the empty payload hashes to a
+        // value no challenge matches.
+        assert!(!try_bind(&pool, "alice", "", 5555).await);
+        assert_eq!(chat_of(&pool, "alice").await, None);
+    }
+
+    /// 3. A wrong nonce never binds.
+    #[tokio::test]
+    async fn a_wrong_nonce_cannot_bind() {
+        let pool = setup().await;
+        let c = connect(&pool, "alice", 111).await;
+        let other = pairing::mint();
+
+        assert_ne!(other.nonce, c.nonce);
+        assert!(!try_bind(&pool, "alice", &other.nonce, 5555).await);
+        assert_eq!(chat_of(&pool, "alice").await, None);
+    }
+
+    /// 4. An expired challenge never binds.
+    #[tokio::test]
+    async fn an_expired_nonce_cannot_bind() {
+        let pool = setup().await;
+        let c = pairing::mint();
+        // Store it already expired.
+        let past = chrono::Utc::now().timestamp() - 1;
+        upsert_link(&pool, "alice", "sealed", "bot111", 111, &c.hash, past)
+            .await
+            .unwrap();
+
+        assert!(!try_bind(&pool, "alice", &c.nonce, 5555).await);
+        assert_eq!(chat_of(&pool, "alice").await, None);
+    }
+
+    /// 5. A used nonce cannot move the chat to a second Telegram account.
+    #[tokio::test]
+    async fn a_replayed_nonce_cannot_change_the_chat() {
+        let pool = setup().await;
+        let c = connect(&pool, "alice", 111).await;
+
+        assert!(try_bind(&pool, "alice", &c.nonce, 5555).await);
+        // The same nonce a second time, from a different chat.
+        assert!(!try_bind(&pool, "alice", &c.nonce, 6666).await);
+        assert_eq!(chat_of(&pool, "alice").await, Some(5555));
+    }
+
+    /// 5b. A connected link cannot be hijacked by a later bare payload either.
+    #[tokio::test]
+    async fn an_already_linked_row_ignores_any_further_start() {
+        let pool = setup().await;
+        let c = connect(&pool, "alice", 111).await;
+        assert!(try_bind(&pool, "alice", &c.nonce, 5555).await);
+
+        // No challenge is stored any more, so every further attempt loses.
+        let link = get_link(&pool, "alice").await.unwrap().unwrap();
+        assert!(link.pairing_hash.is_none());
+        assert!(!try_bind(&pool, "alice", "anythingAtAll", 6666).await);
+        assert_eq!(chat_of(&pool, "alice").await, Some(5555));
+    }
+
+    /// 6. A second Connect invalidates the first Connect's nonce.
+    #[tokio::test]
+    async fn a_new_connect_invalidates_the_old_nonce() {
+        let pool = setup().await;
+        let first = connect(&pool, "alice", 111).await;
+        let second = connect(&pool, "alice", 111).await;
+
+        assert!(!try_bind(&pool, "alice", &first.nonce, 5555).await);
+        assert_eq!(chat_of(&pool, "alice").await, None);
+        // The newest one still works.
+        assert!(try_bind(&pool, "alice", &second.nonce, 5555).await);
+    }
+
+    /// 7. Replacing the token (new bot) invalidates the outstanding nonce.
+    #[tokio::test]
+    async fn replacing_the_token_invalidates_the_old_nonce() {
+        let pool = setup().await;
+        let old = connect(&pool, "alice", 111).await;
+        // A different bot: same user, new token.
+        connect(&pool, "alice", 999).await;
+
+        assert!(!try_bind(&pool, "alice", &old.nonce, 5555).await);
+        assert_eq!(chat_of(&pool, "alice").await, None);
+    }
+
+    /// 8. Disconnect removes the row, so no nonce can bind it.
+    #[tokio::test]
+    async fn disconnect_invalidates_the_nonce() {
+        let pool = setup().await;
+        let c = connect(&pool, "alice", 111).await;
+        assert!(delete_link(&pool, "alice").await.unwrap());
+
+        assert!(!try_bind(&pool, "alice", &c.nonce, 5555).await);
+        assert!(get_link(&pool, "alice").await.unwrap().is_none());
+    }
+
+    /// 9. A challenge minted in an older generation cannot bind after a
+    ///    Connect bumped it.
+    #[tokio::test]
+    async fn an_old_generation_nonce_cannot_bind() {
+        let pool = setup().await;
+        let c = pairing::mint();
+        let exp = pairing::expires_at(chrono::Utc::now().timestamp());
+        upsert_link(&pool, "alice", "sealed", "bot111", 111, &c.hash, exp)
+            .await
+            .unwrap();
+
+        let stale_generation = generation_of(&pool, "alice").await;
+        // A newer connect bumps the row's generation but keeps this hash only
+        // if it were the same challenge; simulate the race by binding with the
+        // generation observed BEFORE the bump.
+        let newer = connect(&pool, "alice", 111).await;
+        assert_ne!(generation_of(&pool, "alice").await, stale_generation);
+
+        let link = get_link(&pool, "alice").await.unwrap().unwrap();
+        let bound = consume_pairing_and_bind(
+            &pool,
+            &newer.hash,
+            link.bot_id,
+            stale_generation, // the generation the old lane captured
+            5555,
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(!bound, "a stale generation must not pair");
+        assert_eq!(chat_of(&pool, "alice").await, None);
+    }
+
+    /// 10. Two simultaneous `/start`s with the same nonce: exactly one wins.
+    #[tokio::test]
+    async fn two_racing_starts_cannot_both_consume_the_nonce() {
+        let pool = setup().await;
+        let c = connect(&pool, "alice", 111).await;
+
+        let a = try_bind(&pool, "alice", &c.nonce, 5555).await;
+        let b = try_bind(&pool, "alice", &c.nonce, 6666).await;
+
+        assert!(a ^ b, "exactly one attempt may win");
+        let chat = chat_of(&pool, "alice").await;
+        assert!(chat == Some(5555) || chat == Some(6666));
+        assert_eq!(
+            get_link(&pool, "alice")
+                .await
+                .unwrap()
+                .unwrap()
+                .pairing_hash,
+            None,
+            "the challenge is consumed"
+        );
+    }
+
+    /// 11. One user's nonce cannot pair another user's row.
+    #[tokio::test]
+    async fn one_user_cannot_bind_another_users_chat() {
+        let pool = setup().await;
+        connect(&pool, "alice", 111).await;
+        let bob = connect(&pool, "bob", 222).await;
+
+        // Alice's row has no challenge, so Bob's nonce must not touch it.
+        assert!(!try_bind(&pool, "alice", &bob.nonce, 5555).await);
+        assert_eq!(chat_of(&pool, "alice").await, None);
+        // And Bob's own row still pairs correctly.
+        assert!(try_bind(&pool, "bob", &bob.nonce, 6666).await);
+        assert_eq!(chat_of(&pool, "bob").await, Some(6666));
+    }
+
+    /// 12. The stored value is a hash, and the status payload never carries a
+    ///     nonce or a token.
+    #[tokio::test]
+    async fn storage_and_status_never_expose_the_nonce() {
+        let pool = setup().await;
+        let c = connect(&pool, "alice", 111).await;
+
+        let stored = get_link(&pool, "alice").await.unwrap().unwrap();
+        let stored_hash = stored.pairing_hash.unwrap();
+        assert_ne!(stored_hash, c.nonce, "the plaintext nonce is never stored");
+        assert_eq!(stored_hash, pairing::hash_nonce(&c.nonce));
+
+        let status = crate::telegram::LinkStatus {
+            state: "pending".into(),
+            bot_username: Some("bot111".into()),
+            bot_id: Some(111),
+            linked: false,
+            start_link: None,
+        };
+        let payload = status.to_payload();
+        assert!(!payload.contains(&c.nonce));
+        assert!(!payload.contains("token"));
+        assert!(!payload.contains("sealed"));
+    }
 }

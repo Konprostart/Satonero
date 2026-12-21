@@ -11,6 +11,7 @@ pub mod api;
 pub mod crypto;
 pub mod db;
 pub mod notify;
+pub mod pairing;
 pub mod poll;
 
 pub use actions::{handle as handle_dm, is_telegram_dm};
@@ -30,6 +31,10 @@ pub struct LinkStatus {
     pub bot_username: Option<String>,
     pub bot_id: Option<i64>,
     pub linked: bool,
+    /// Deep link carrying the pairing nonce. Present only in the reply to the
+    /// `connect` that minted it — the app puts it behind "Open my Telegram
+    /// bot", and it is never stored or returned again.
+    pub start_link: Option<String>,
 }
 
 impl LinkStatus {
@@ -39,13 +44,14 @@ impl LinkStatus {
             bot_username: None,
             bot_id: None,
             linked: false,
+            start_link: None,
         }
     }
 
     /// Serialised for the app. By construction there is no token field.
     pub fn to_payload(&self) -> String {
         format!(
-            "{{\"state\":\"{}\",\"bot_username\":{},\"bot_id\":{},\"linked\":{}}}",
+            "{{\"state\":\"{}\",\"bot_username\":{},\"bot_id\":{},\"linked\":{},\"start_link\":{}}}",
             self.state,
             match &self.bot_username {
                 Some(u) => format!("\"{u}\""),
@@ -55,7 +61,11 @@ impl LinkStatus {
                 Some(id) => id.to_string(),
                 None => "null".to_string(),
             },
-            self.linked
+            self.linked,
+            match &self.start_link {
+                Some(l) => format!("\"{l}\""),
+                None => "null".to_string(),
+            }
         )
     }
 }
@@ -84,20 +94,39 @@ pub async fn connect(
     }
 
     let sealed = crypto::encrypt(node_keys, token)?;
+
+    // Mint the pairing challenge. Only its hash is stored; the plaintext goes
+    // into the deep link returned below and nowhere else.
+    let challenge = pairing::mint();
+    let expires = pairing::expires_at(chrono::Utc::now().timestamp());
+    let username = me.username.as_deref().unwrap_or(&me.first_name).to_string();
+
     db::upsert_link(
         pool,
         master_pubkey,
         &sealed,
-        me.username.as_deref().unwrap_or(&me.first_name),
+        &username,
         me.id,
+        &challenge.hash,
+        expires,
     )
     .await?;
+
+    // `t.me/<bot>?start=<nonce>`: the user opening this in Telegram makes
+    // their `/start` carry the nonce, which is what proves they are the one
+    // who holds the token.
+    let start_link = format!(
+        "https://t.me/{}?start={}",
+        username.trim_start_matches('@'),
+        challenge.nonce
+    );
 
     Ok(LinkStatus {
         state: "pending".to_string(),
         bot_username: me.username,
         bot_id: Some(me.id),
         linked: false,
+        start_link: Some(start_link),
     })
 }
 
@@ -110,6 +139,9 @@ pub async fn status(pool: &Pool<Sqlite>, master_pubkey: &str) -> Result<LinkStat
             bot_username: Some(l.bot_username),
             bot_id: Some(l.bot_id),
             linked: l.chat_id.is_some() && l.state == "linked",
+            // A fresh challenge is only ever handed out by `connect`; a status
+            // read must not resurrect one.
+            start_link: None,
         }),
     }
 }
