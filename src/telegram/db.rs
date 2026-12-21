@@ -341,8 +341,12 @@ mod tests {
         get_link(pool, user).await.unwrap().unwrap().chat_id
     }
 
+    /// Attempts a `/start` the way the poll lane does. A missing row means
+    /// there is nothing to bind, so the attempt simply loses.
     async fn try_bind(pool: &Pool<Sqlite>, user: &str, nonce: &str, chat: i64) -> bool {
-        let link = get_link(pool, user).await.unwrap().unwrap();
+        let Some(link) = get_link(pool, user).await.unwrap() else {
+            return false;
+        };
         consume_pairing_and_bind(
             pool,
             &pairing::hash_nonce(nonce),
