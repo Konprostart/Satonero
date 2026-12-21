@@ -1,0 +1,114 @@
+//! Per-user Telegram bots.
+//!
+//! Each user connects their own bot (token from @BotFather). The node
+//! validates it with `getMe`, stores it sealed with NIP-44, long-polls it with
+//! `getUpdates`, binds `/start`'s chat id to the user's master public key, and
+//! pushes trade notifications. Nothing here touches the trading path: every
+//! entry point is best-effort and errors are logged, never propagated.
+
+pub mod api;
+pub mod crypto;
+pub mod db;
+pub mod notify;
+pub mod poll;
+
+pub use db::TelegramLink;
+pub use notify::TradeEvent;
+pub use poll::PollRegistry;
+
+use mostro_core::error::MostroError::{self, *};
+use mostro_core::error::ServiceError;
+use nostr_sdk::prelude::Keys;
+use sqlx::{Pool, Sqlite};
+
+/// Public view of a user's link. Never carries the token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkStatus {
+    pub state: String,
+    pub bot_username: Option<String>,
+    pub bot_id: Option<i64>,
+    pub linked: bool,
+}
+
+impl LinkStatus {
+    pub fn absent() -> Self {
+        Self {
+            state: "none".to_string(),
+            bot_username: None,
+            bot_id: None,
+            linked: false,
+        }
+    }
+
+    /// Serialised for the app. By construction there is no token field.
+    pub fn to_payload(&self) -> String {
+        format!(
+            "{{\"state\":\"{}\",\"bot_username\":{},\"bot_id\":{},\"linked\":{}}}",
+            self.state,
+            match &self.bot_username {
+                Some(u) => format!("\"{u}\""),
+                None => "null".to_string(),
+            },
+            match self.bot_id {
+                Some(id) => id.to_string(),
+                None => "null".to_string(),
+            },
+            self.linked
+        )
+    }
+}
+
+/// Validates a token, stores it sealed, and reports the bot identity.
+pub async fn connect(
+    pool: &Pool<Sqlite>,
+    node_keys: &Keys,
+    master_pubkey: &str,
+    token: &str,
+) -> Result<LinkStatus, MostroError> {
+    if !crypto::looks_like_token(token) {
+        return Err(MostroCantDo(mostro_core::error::CantDoReason::InvalidToken));
+    }
+
+    // Prove the token is live before storing anything.
+    let me = api::get_me(token)
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::IOError(format!("telegram getMe: {e}"))))?;
+    if !me.is_bot {
+        return Err(MostroCantDo(mostro_core::error::CantDoReason::InvalidToken));
+    }
+
+    let sealed = crypto::encrypt(node_keys, token)?;
+    db::upsert_link(
+        pool,
+        master_pubkey,
+        &sealed,
+        me.username.as_deref().unwrap_or(&me.first_name),
+        me.id,
+    )
+    .await?;
+
+    Ok(LinkStatus {
+        state: "pending".to_string(),
+        bot_username: me.username,
+        bot_id: Some(me.id),
+        linked: false,
+    })
+}
+
+/// Reads a user's current link state (without the token).
+pub async fn status(pool: &Pool<Sqlite>, master_pubkey: &str) -> Result<LinkStatus, MostroError> {
+    match db::get_link(pool, master_pubkey).await? {
+        None => Ok(LinkStatus::absent()),
+        Some(l) => Ok(LinkStatus {
+            state: l.state.clone(),
+            bot_username: Some(l.bot_username),
+            bot_id: Some(l.bot_id),
+            linked: l.chat_id.is_some() && l.state == "linked",
+        }),
+    }
+}
+
+/// Removes the link and stops its poll lane.
+pub async fn disconnect(pool: &Pool<Sqlite>, master_pubkey: &str) -> Result<bool, MostroError> {
+    db::delete_link(pool, master_pubkey).await
+}

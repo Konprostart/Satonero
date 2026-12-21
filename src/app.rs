@@ -247,6 +247,14 @@ async fn handle_message_action_no_ln(
             .await
             .map_err(|e| e.into()),
 
+        // Per-user Telegram bot control travels over the ordinary DM channel:
+        // `SendDm` with a `TextMessage` body. The token is inside the same
+        // NIP-44 envelope as any other DM, and the sender is the identity the
+        // transport already verified inside the ciphertext — the JSON body
+        // never decides who is talking. A DM that is not a Telegram control
+        // message is refused here rather than silently swallowed.
+        Action::SendDm => telegram_dm_action(ctx, event).await.map_err(|e| e.into()),
+
         // Dispute and rating actions
         Action::Dispute => dispute_action(ctx, msg, event, my_keys)
             .await
@@ -760,6 +768,44 @@ async fn dispatch_cashu(
         // (release/cancel/dispute) replace these arms one at a time.
         _ => Err(MostroError::MostroCantDo(CantDoReason::InvalidAction).into()),
     }
+}
+
+
+/// Handles a `SendDm` whose body is a Telegram control message.
+///
+/// Only `event.identity` (proven inside the ciphertext) authorises a token
+/// write. The reply is a normal DM back to the same identity and carries no
+/// token.
+async fn telegram_dm_action(ctx: &AppContext, event: &UnwrappedMessage) -> Result<()> {
+    let text = match event
+        .message
+        .get_inner_message_kind()
+        .get_payload()
+    {
+        Some(Payload::TextMessage(p)) => p.clone(),
+        _ => return Err(MostroError::MostroCantDo(CantDoReason::InvalidTextMessage).into()),
+    };
+
+    if !crate::telegram::actions::is_telegram_dm(&text) {
+        return Err(MostroError::MostroCantDo(CantDoReason::InvalidAction).into());
+    }
+
+    // The identity comes from the verified transport, never from `text`.
+    let identity = event.identity.to_string();
+    let reply =
+        crate::telegram::actions::handle(ctx.pool(), ctx.keys(), &identity, &text).await?;
+
+    // Answer on the same DM channel. A failed reply must not fail the action:
+    // the token has already been stored (or refused) by this point.
+    let out = Message::new_dm(None, None, Action::SendDm, Some(Payload::TextMessage(reply)));
+    let payload = match out.as_json() {
+        Ok(p) => p,
+        Err(_) => return Ok(()),
+    };
+    if let Err(e) = crate::util::send_dm(event.identity, ctx.keys(), &payload, None).await {
+        tracing::warn!("telegram: could not answer the control DM: {e}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

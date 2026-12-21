@@ -15,6 +15,7 @@ pub mod publish;
 pub mod rpc;
 pub mod scheduler;
 pub mod spam_gate;
+pub mod telegram;
 pub mod util;
 
 /// Convenience alias mirroring the one `nostr` (pre-0.45) used to re-export
