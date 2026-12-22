@@ -8,6 +8,7 @@
 
 pub mod actions;
 pub mod api;
+pub mod attempt;
 pub mod crypto;
 pub mod db;
 pub mod notify;
@@ -89,6 +90,18 @@ pub async fn connect(
     master_pubkey: &str,
     token: &str,
 ) -> Result<LinkStatus, MostroError> {
+    connect_guarded(pool, node_keys, master_pubkey, token, None).await
+}
+
+/// [`connect`] with the attempt guard: marks the side-effect boundary right
+/// before the link row is written.
+pub async fn connect_guarded(
+    pool: &Pool<Sqlite>,
+    node_keys: &Keys,
+    master_pubkey: &str,
+    token: &str,
+    guard: Option<&mut crate::telegram::attempt::AttemptGuard>,
+) -> Result<LinkStatus, MostroError> {
     if !crypto::looks_like_token(token) {
         return Err(MostroCantDo(
             mostro_core::error::CantDoReason::InvalidParameters,
@@ -119,6 +132,14 @@ pub async fn connect(
     let challenge = pairing::mint();
     let expires = pairing::expires_at(chrono::Utc::now().timestamp());
     let username = me.username.as_deref().unwrap_or(&me.first_name).to_string();
+
+    // Side effect begins here: the upsert bumps `generation` and replaces the
+    // pairing challenge, invalidating any deep link already handed out. An
+    // interruption from this point on is `OutcomeUnknown`, not a retryable
+    // failure.
+    if let Some(g) = guard {
+        g.begin_effect();
+    }
 
     db::upsert_link(
         pool,
@@ -192,6 +213,20 @@ pub async fn set_notifications(
     master_pubkey: &str,
     enabled: bool,
 ) -> Result<LinkStatus, MostroError> {
+    set_notifications_guarded(pool, master_pubkey, enabled, None).await
+}
+
+/// [`set_notifications`] with the attempt guard: marks the side-effect
+/// boundary right before the preference is written.
+pub async fn set_notifications_guarded(
+    pool: &Pool<Sqlite>,
+    master_pubkey: &str,
+    enabled: bool,
+    guard: Option<&mut crate::telegram::attempt::AttemptGuard>,
+) -> Result<LinkStatus, MostroError> {
+    if let Some(g) = guard {
+        g.begin_effect();
+    }
     let updated = db::set_notifications_enabled(pool, master_pubkey, enabled).await?;
     if !updated {
         return Ok(LinkStatus::absent());
@@ -201,6 +236,19 @@ pub async fn set_notifications(
 
 /// Removes the link and stops its poll lane.
 pub async fn disconnect(pool: &Pool<Sqlite>, master_pubkey: &str) -> Result<bool, MostroError> {
+    disconnect_guarded(pool, master_pubkey, None).await
+}
+
+/// [`disconnect`] with the attempt guard: marks the side-effect boundary right
+/// before the link row is deleted.
+pub async fn disconnect_guarded(
+    pool: &Pool<Sqlite>,
+    master_pubkey: &str,
+    guard: Option<&mut crate::telegram::attempt::AttemptGuard>,
+) -> Result<bool, MostroError> {
+    if let Some(g) = guard {
+        g.begin_effect();
+    }
     db::delete_link(pool, master_pubkey).await
 }
 

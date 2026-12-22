@@ -787,7 +787,19 @@ async fn telegram_dm_action(ctx: &AppContext, event: &UnwrappedMessage) -> Resul
 
     // The identity comes from the verified transport, never from `text`.
     let identity = event.identity.to_string();
-    let reply = crate::telegram::handle_dm(ctx.pool(), ctx.keys(), &identity, &text).await?;
+    // The client's correlation id, carried in the outer MessageKind. Returned
+    // in the reply's MessageKind so the client can match the answer to its
+    // request (the body itself carries none).
+    let request_id = event.message.get_inner_message_kind().request_id;
+    let reply = crate::telegram::actions::handle_with_request_id(
+        ctx.pool(),
+        ctx.keys(),
+        &identity,
+        &text,
+        request_id,
+        ctx.telegram_attempts(),
+    )
+    .await?;
 
     // Answer on the same DM channel the client is listening on. In
     // reputation mode the transport `p` tag is the trade key (`event.sender`),
@@ -798,7 +810,7 @@ async fn telegram_dm_action(ctx: &AppContext, event: &UnwrappedMessage) -> Resul
     // stored (or refused) by this point.
     let out = Message::new_dm(
         None,
-        None,
+        request_id,
         Action::SendDm,
         Some(Payload::TextMessage(reply)),
     );

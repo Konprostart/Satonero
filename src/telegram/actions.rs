@@ -92,6 +92,88 @@ pub async fn handle(
     identity: &str,
     text: &str,
 ) -> Result<String, MostroError> {
+    handle_inner(pool, node_keys, identity, text, None).await
+}
+
+/// Handles one Telegram-control DM with single-flight protection.
+///
+/// A repeat of the same `(identity, SendDm, request_id)` joins the attempt
+/// already running instead of running the operation twice; a completed
+/// `Done` or an `OutcomeUnknown` is replayed from the guard. `TooManyRequests`
+/// is returned when the guard is full and nothing safe can be evicted.
+pub async fn handle_with_request_id(
+    pool: &Pool<Sqlite>,
+    node_keys: &Keys,
+    identity: &str,
+    text: &str,
+    request_id: Option<u64>,
+    guard: &crate::telegram::attempt::AttemptGuardRegistry,
+) -> Result<String, MostroError> {
+    // Without a correlation id there is nothing to key on; run directly.
+    let Some(request_id) = request_id else {
+        return handle(pool, node_keys, identity, text).await;
+    };
+
+    let key = (
+        identity.to_string(),
+        mostro_core::message::Action::SendDm.to_string(),
+        request_id,
+    );
+
+    match guard.claim(key) {
+        Err(crate::telegram::attempt::GuardError::Full) => Err(MostroCantDo(
+            mostro_core::error::CantDoReason::TooManyRequests,
+        )),
+        Ok(crate::telegram::attempt::Claim::Replay(outcome)) => {
+            Ok(outcome_body(outcome))
+        }
+        Ok(crate::telegram::attempt::Claim::Own(mut g)) => {
+            let result = handle_inner(pool, node_keys, identity, text, Some(&mut g)).await;
+            let outcome = match &result {
+                Ok(body) => crate::telegram::attempt::AttemptOutcome::Done(Ok(body.clone())),
+                Err(MostroCantDo(reason)) => {
+                    crate::telegram::attempt::AttemptOutcome::Done(Err(reason.clone()))
+                }
+                Err(_) => crate::telegram::attempt::AttemptOutcome::OutcomeUnknown,
+            };
+            g.finish(outcome);
+            result
+        }
+        Ok(crate::telegram::attempt::Claim::Wait { mut rx, finished }) => {
+            if let Some(outcome) = finished {
+                return Ok(outcome_body(outcome));
+            }
+            loop {
+                if let Some(outcome) = rx.borrow_and_update().clone() {
+                    return Ok(outcome_body(outcome));
+                }
+                match rx.changed().await {
+                    Ok(()) => continue,
+                    Err(_) => return Ok(error_body("", "could not confirm the request")),
+                }
+            }
+        }
+    }
+}
+
+/// Turns a cached outcome into the body the caller returns.
+fn outcome_body(outcome: crate::telegram::attempt::AttemptOutcome) -> String {
+    use crate::telegram::attempt::AttemptOutcome;
+    match outcome {
+        AttemptOutcome::Done(Ok(body)) => body,
+        AttemptOutcome::Done(Err(_)) => error_body("", "rejected by the node"),
+        AttemptOutcome::OutcomeUnknown => error_body("", "unknown outcome"),
+        AttemptOutcome::FailedBeforeExecution(reason) => error_body("", &reason),
+    }
+}
+
+async fn handle_inner(
+    pool: &Pool<Sqlite>,
+    node_keys: &Keys,
+    identity: &str,
+    text: &str,
+    mut guard: Option<&mut crate::telegram::attempt::AttemptGuard>,
+) -> Result<String, MostroError> {
     // A control DM is a few hundred bytes; anything larger is not ours (and a
     // huge body is a cheap way to make the node parse attacker-controlled
     // JSON). Reject before parsing.
@@ -122,7 +204,7 @@ pub async fn handle(
             let Some(token) = req.token.as_deref() else {
                 return Ok(error_body("connect", "missing token"));
             };
-            match telegram::connect(pool, node_keys, identity, token).await {
+            match telegram::connect_guarded(pool, node_keys, identity, token, guard.as_deref_mut()).await {
                 Ok(status) => {
                     info!("telegram: bot connected for a user");
                     Response {
@@ -159,7 +241,7 @@ pub async fn handle(
             },
             Err(_) => return Ok(error_body("status", "could not read status")),
         },
-        "disconnect" => match telegram::disconnect(pool, identity).await {
+        "disconnect" => match telegram::disconnect_guarded(pool, identity, guard.as_deref_mut()).await {
             Ok(_) => Response {
                 satonero_telegram: VERSION,
                 ok: true,
@@ -173,7 +255,7 @@ pub async fn handle(
             let Some(enabled) = req.enabled else {
                 return Ok(error_body("notifications", "missing enabled"));
             };
-            match telegram::set_notifications(pool, identity, enabled).await {
+            match telegram::set_notifications_guarded(pool, identity, enabled, guard.as_deref_mut()).await {
                 Ok(status) => Response {
                     satonero_telegram: VERSION,
                     ok: true,
