@@ -2837,6 +2837,12 @@ mod tests {
                 payout_payment_hash char(64),
                 payout_claimed_at integer,
                 payout_claim_seq integer,
+                -- Added by migrations/20261211120000_orders_payout_no_route_streak.sql;
+                -- kept in step so the hand-built schema matches the real one.
+                payout_no_route_streak integer not null default 0,
+                -- Added by migrations/20261212120000_orders_payout_failed_record_ns.sql
+                -- (PR #1167); NULL means "no failed record seen yet".
+                payout_failed_record_ns integer,
                 hold_settled_at integer
             )
             "#,
