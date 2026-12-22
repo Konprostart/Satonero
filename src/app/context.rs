@@ -41,6 +41,9 @@ pub type OrderMsgQueue = Arc<RwLock<Vec<(Message, PublicKey)>>>;
 pub struct AppContext {
     pool: Arc<Pool<Sqlite>>,
     order_locks: OrderLocks,
+    /// Single-flight guard for Telegram control requests, keyed on
+    /// `(identity, action, request_id)`.
+    telegram_attempts: crate::telegram::attempt::AttemptGuardRegistry,
     nostr_client: Client,
     settings: Arc<Settings>,
     order_msg_queue: OrderMsgQueue,
@@ -78,6 +81,7 @@ impl AppContext {
         Self {
             pool,
             order_locks: OrderLocks::new(),
+            telegram_attempts: crate::telegram::attempt::AttemptGuardRegistry::new(),
             nostr_client,
             settings,
             order_msg_queue,
@@ -132,6 +136,11 @@ impl AppContext {
     /// Per-order locks (see [`OrderLocks`]).
     pub fn order_locks(&self) -> &OrderLocks {
         &self.order_locks
+    }
+
+    /// Single-flight guard for Telegram control requests.
+    pub fn telegram_attempts(&self) -> &crate::telegram::attempt::AttemptGuardRegistry {
+        &self.telegram_attempts
     }
 
     /// Cloned database connection pool (`Arc`) for `'static` tasks/spawns.
