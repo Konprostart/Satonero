@@ -124,9 +124,7 @@ pub async fn handle_with_request_id(
         Err(crate::telegram::attempt::GuardError::Full) => Err(MostroCantDo(
             mostro_core::error::CantDoReason::TooManyRequests,
         )),
-        Ok(crate::telegram::attempt::Claim::Replay(outcome)) => {
-            Ok(outcome_body(outcome))
-        }
+        Ok(crate::telegram::attempt::Claim::Replay(outcome)) => Ok(outcome_body(outcome)),
         Ok(crate::telegram::attempt::Claim::Own(mut g)) => {
             let result = handle_inner(pool, node_keys, identity, text, Some(&mut g)).await;
             let outcome = match &result {
@@ -204,7 +202,9 @@ async fn handle_inner(
             let Some(token) = req.token.as_deref() else {
                 return Ok(error_body("connect", "missing token"));
             };
-            match telegram::connect_guarded(pool, node_keys, identity, token, guard.as_deref_mut()).await {
+            match telegram::connect_guarded(pool, node_keys, identity, token, guard.as_deref_mut())
+                .await
+            {
                 Ok(status) => {
                     info!("telegram: bot connected for a user");
                     Response {
@@ -241,21 +241,25 @@ async fn handle_inner(
             },
             Err(_) => return Ok(error_body("status", "could not read status")),
         },
-        "disconnect" => match telegram::disconnect_guarded(pool, identity, guard.as_deref_mut()).await {
-            Ok(_) => Response {
-                satonero_telegram: VERSION,
-                ok: true,
-                op: "disconnect",
-                error: None,
-                status: Some(telegram::LinkStatus::absent().into()),
-            },
-            Err(_) => return Ok(error_body("disconnect", "could not disconnect")),
-        },
+        "disconnect" => {
+            match telegram::disconnect_guarded(pool, identity, guard.as_deref_mut()).await {
+                Ok(_) => Response {
+                    satonero_telegram: VERSION,
+                    ok: true,
+                    op: "disconnect",
+                    error: None,
+                    status: Some(telegram::LinkStatus::absent().into()),
+                },
+                Err(_) => return Ok(error_body("disconnect", "could not disconnect")),
+            }
+        }
         "notifications" => {
             let Some(enabled) = req.enabled else {
                 return Ok(error_body("notifications", "missing enabled"));
             };
-            match telegram::set_notifications_guarded(pool, identity, enabled, guard.as_deref_mut()).await {
+            match telegram::set_notifications_guarded(pool, identity, enabled, guard.as_deref_mut())
+                .await
+            {
                 Ok(status) => Response {
                     satonero_telegram: VERSION,
                     ok: true,

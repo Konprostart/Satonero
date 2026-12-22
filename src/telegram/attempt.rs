@@ -111,6 +111,7 @@ pub struct AttemptGuard {
 }
 
 /// Either we own the attempt, or we are waiting on another's outcome.
+#[derive(Debug)]
 pub enum Claim {
     /// Caller is the executor. Must call [`AttemptGuard::finish`] (or drop it).
     Own(AttemptGuard),
@@ -122,8 +123,6 @@ pub enum Claim {
     },
     /// A `Done` outcome already cached.
     Replay(AttemptOutcome),
-    /// No capacity: refuse the caller.
-    Full,
 }
 
 impl AttemptGuardRegistry {
@@ -261,6 +260,16 @@ impl AttemptGuard {
     }
 }
 
+impl std::fmt::Debug for AttemptGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttemptGuard")
+            .field("key", &self.key)
+            .field("finished", &self.finished)
+            .field("effect_started", &self.effect_started)
+            .finish()
+    }
+}
+
 impl Drop for AttemptGuard {
     fn drop(&mut self) {
         if self.finished {
@@ -285,11 +294,7 @@ mod tests {
     use tokio::time::timeout;
 
     fn key(request_id: u64) -> Key {
-        (
-            "alice".to_string(),
-            Action::SendDm.to_string(),
-            request_id,
-        )
+        ("alice".to_string(), Action::SendDm.to_string(), request_id)
     }
 
     #[tokio::test]
