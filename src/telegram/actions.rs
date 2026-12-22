@@ -257,9 +257,7 @@ async fn handle_inner(
             let Some(enabled) = req.enabled else {
                 return Ok(error_body("notifications", "missing enabled"));
             };
-            match telegram::set_notifications_guarded(pool, identity, enabled, guard.as_deref_mut())
-                .await
-            {
+            match telegram::set_notifications_guarded(pool, identity, enabled, guard).await {
                 Ok(status) => Response {
                     satonero_telegram: VERSION,
                     ok: true,

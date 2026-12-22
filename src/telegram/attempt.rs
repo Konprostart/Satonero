@@ -192,7 +192,7 @@ impl AttemptGuardRegistry {
                 }
                 Entry::Finished { expires_at, .. } => {
                     let when = expires_at.unwrap_or(now);
-                    if oldest_finished.as_ref().map_or(true, |(t, _)| when < *t) {
+                    if oldest_finished.as_ref().is_none_or(|(t, _)| when < *t) {
                         oldest_finished = Some((when, key.clone()));
                     }
                 }
