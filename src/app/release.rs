@@ -1087,7 +1087,9 @@ async fn dispatch_payout(
                                 buyer_pubkey,
                                 &my_keys,
                                 request_id,
-                                None,
+                                // LND's own settle time when it recorded it; the
+                                // CAS commit instant otherwise.
+                                found.resolved_at,
                                 found.fee_sat,
                             )
                             .await;
@@ -1900,12 +1902,22 @@ async fn payment_success(
     // overwriting fields modified by concurrent processes (dev_fee_paid,
     // dev_fee_payment_hash, etc.)
     // The WHERE guard prevents double success transitions from concurrent tasks.
+    //
+    // `success_at` is the immutable "when did this order reach Success" stamp
+    // (migrations/20261002120100_order_success_at.sql). It is bound only in
+    // this guarded UPDATE, so a repeat finalization — whose WHERE no longer
+    // matches — can never overwrite the first value. The stamp is LND's own
+    // settle time when the caller knows it, otherwise the instant this CAS
+    // commits: the order reached Success now, and leaving it NULL would make
+    // the recompute read the trade as predating every snapshot (§10.7).
+    let success_at = succeeded_at.unwrap_or_else(|| chrono::Utc::now().timestamp());
     let result = sqlx::query(
-        "UPDATE orders SET status = ?, event_id = ?, routing_fee = ? WHERE id = ? AND status = ?",
+        "UPDATE orders SET status = ?, event_id = ?, routing_fee = ?, success_at = ? WHERE id = ? AND status = ?",
     )
     .bind(&order_updated.status)
     .bind(&order_updated.event_id)
     .bind(routing_fee)
+    .bind(success_at)
     .bind(order_updated.id)
     .bind(Status::SettledHoldInvoice.to_string())
     .execute(pool)
@@ -4386,6 +4398,216 @@ mod tests {
         let db_order = Order::by_id(&pool, order.id).await.unwrap().unwrap();
         assert_eq!(db_order.status, Status::Success.to_string());
         assert_eq!(db_order.routing_fee, 7);
+    }
+
+    /// The immutable Success stamp as stored on the row.
+    async fn success_at_of(pool: &SqlitePool, id: uuid::Uuid) -> Option<i64> {
+        sqlx::query_scalar::<_, Option<i64>>("SELECT success_at FROM orders WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn payment_success_stamps_success_at_with_lnds_settle_time() {
+        // The caller passes when LND settled the payout; that is the instant
+        // stamped, not the wall clock of this test.
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let mut order = fiat_sent_sell_order(seller, buyer);
+        order.status = Status::SettledHoldInvoice.to_string();
+        let mut order = order.create(&pool).await.unwrap();
+        let my_keys = Keys::generate();
+        let settled_at = 1_700_000_123i64;
+
+        let result =
+            payment_success(&ctx, &mut order, buyer, &my_keys, None, Some(settled_at), 0).await;
+
+        assert!(result.unwrap());
+        assert_eq!(
+            success_at_of(&pool, order.id).await,
+            Some(settled_at),
+            "success_at is LND's settle time, not the test's clock"
+        );
+    }
+
+    #[tokio::test]
+    async fn payment_success_stamps_success_at_when_lnds_time_is_unknown() {
+        // `succeeded_at: None` means the node does not know when LND settled
+        // it. The order still reached Success now, so the CAS stamps its own
+        // commit instant rather than leaving the immutable column NULL — a
+        // NULL would be read as "succeeded before every snapshot".
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let mut order = fiat_sent_sell_order(seller, buyer);
+        order.status = Status::SettledHoldInvoice.to_string();
+        let mut order = order.create(&pool).await.unwrap();
+        let my_keys = Keys::generate();
+        let before = chrono::Utc::now().timestamp();
+
+        let result = payment_success(&ctx, &mut order, buyer, &my_keys, None, None, 0).await;
+
+        let after = chrono::Utc::now().timestamp();
+        assert!(result.unwrap());
+        let stamped = success_at_of(&pool, order.id).await;
+        let at = stamped.expect("the Success CAS always stamps success_at");
+        assert!(
+            at >= before && at <= after,
+            "the stamp is the CAS commit instant ({before}..={after}), got {at}"
+        );
+        // Not counted into the time-bounded health metrics either: `None` still
+        // means "when unknown" for those.
+        assert!(ctx.health_stats().last_success_in_memory().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_repeated_finalization_never_rewrites_success_at() {
+        // A second `payment_success` on an already-Success order matches no
+        // rows in the guarded UPDATE, so the original stamp survives.
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let mut order = fiat_sent_sell_order(seller, buyer);
+        order.status = Status::SettledHoldInvoice.to_string();
+        let mut order = order.create(&pool).await.unwrap();
+        let my_keys = Keys::generate();
+        let first_at = 1_700_000_111i64;
+
+        assert!(
+            payment_success(&ctx, &mut order, buyer, &my_keys, None, Some(first_at), 0)
+                .await
+                .unwrap()
+        );
+        assert_eq!(success_at_of(&pool, order.id).await, Some(first_at));
+
+        // Re-run with a different timestamp: the WHERE guard (`status =
+        // settled-hold-invoice`) no longer matches, so the row is untouched.
+        let again = payment_success(
+            &ctx,
+            &mut order,
+            buyer,
+            &my_keys,
+            None,
+            Some(1_700_000_999),
+            0,
+        )
+        .await;
+        assert!(again.unwrap(), "a no-op CAS is still terminal");
+        assert_eq!(
+            success_at_of(&pool, order.id).await,
+            Some(first_at),
+            "the original success_at must survive a repeated finalization"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_invalid_cas_leaves_success_at_unset() {
+        // The order is not in settled-hold-invoice, so the guarded UPDATE
+        // matches nothing: neither the status nor success_at changes.
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let mut order = fiat_sent_sell_order(seller, buyer);
+        order.status = Status::Active.to_string();
+        let mut order = order.create(&pool).await.unwrap();
+        let my_keys = Keys::generate();
+
+        let result = payment_success(
+            &ctx,
+            &mut order,
+            buyer,
+            &my_keys,
+            None,
+            Some(1_700_000_123),
+            0,
+        )
+        .await;
+
+        assert!(result.unwrap());
+        let db_order = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(db_order.status, Status::Active.to_string());
+        assert_eq!(
+            success_at_of(&pool, order.id).await,
+            None,
+            "a CAS that matched no row must not stamp success_at"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reconciled_success_stamps_lnds_resolved_at_and_clears_the_marker() {
+        // End to end through the reconciler: LND's resolved_at becomes
+        // success_at, and the existing payout_payment_hash cleanup is
+        // unchanged — both in the same finalized transition.
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, token) = settled_order_with_marker(&pool).await;
+        let resolved_at = 1_700_000_321i64;
+        let mut ln = StubLnClient {
+            status: Some(PaymentStatus::Succeeded),
+            error: false,
+            resolved_at: Some(resolved_at),
+        };
+
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+            .await
+            .unwrap();
+
+        let db_order = Order::by_id(&pool, id).await.unwrap().unwrap();
+        assert_eq!(db_order.status, Status::Success.to_string());
+        assert_eq!(
+            success_at_of(&pool, id).await,
+            Some(resolved_at),
+            "the reconciled payout stamps LND's own settle time"
+        );
+        assert!(
+            marker_of(&pool, id).await.is_none(),
+            "marker released after finalize, unchanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reconciled_success_without_lnds_time_stamps_the_cas_instant() {
+        // LND resolved the payment but left no settle time: the order still
+        // reached Success now, so the immutable stamp is the CAS commit
+        // instant — never NULL (NULL reads as "succeeded before any
+        // snapshot"). The health metrics still stay out of this one, since
+        // they treat an unknown time as unknown.
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, token) = settled_order_with_marker(&pool).await;
+        let before = chrono::Utc::now().timestamp();
+        let mut ln = StubLnClient {
+            status: Some(PaymentStatus::Succeeded),
+            error: false,
+            resolved_at: None,
+        };
+
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+            .await
+            .unwrap();
+        let after = chrono::Utc::now().timestamp();
+
+        let at = success_at_of(&pool, id)
+            .await
+            .expect("the Success CAS always stamps success_at");
+        assert!(
+            at >= before && at <= after,
+            "stamp is the CAS commit instant ({before}..={after}), got {at}"
+        );
+        assert!(ctx.health_stats().last_success_in_memory().is_none());
     }
 
     // --- reconcile_inflight_payout branch coverage (stubbed LND) ---
