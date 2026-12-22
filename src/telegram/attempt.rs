@@ -89,6 +89,11 @@ enum Entry {
 #[derive(Clone, Default)]
 pub struct AttemptGuardRegistry {
     inner: Arc<Mutex<HashMap<Key, Entry>>>,
+    /// Test-only time shift (milliseconds) added to every `Instant::now()`
+    /// reading, so the ten-minute `OutcomeUnknown` TTL can be crossed without
+    /// sleeping. Shared so a test can advance it between `finish` and the
+    /// next `claim`. Zero in production.
+    clock_offset_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Why the guard could not be taken.
@@ -102,6 +107,9 @@ pub enum GuardError {
 /// One attempt's ownership of a key.
 pub struct AttemptGuard {
     registry: Arc<Mutex<HashMap<Key, Entry>>>,
+    /// Clone of the registry's test-only clock shift, so `finish` stamps
+    /// `expires_at` from the same clock `claim` reads.
+    clock_offset_ms: Arc<std::sync::atomic::AtomicU64>,
     key: Key,
     tx: watch::Sender<Option<AttemptOutcome>>,
     finished: bool,
@@ -130,12 +138,45 @@ impl AttemptGuardRegistry {
         Self::default()
     }
 
+    /// Test seam: advance the registry's clock by [by]. Lets a test cross the
+    /// `OutcomeUnknown` TTL without sleeping. Production never calls it.
+    #[cfg(test)]
+    fn advance_clock(&self, by: Duration) {
+        self.clock_offset_ms
+            .fetch_add(by.as_millis() as u64, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Registry-local "now", shifted only by the test seam.
+    fn now(&self) -> Instant {
+        let offset = Duration::from_millis(
+            self.clock_offset_ms
+                .load(std::sync::atomic::Ordering::SeqCst),
+        );
+        Instant::now() + offset
+    }
+
     /// Claim the key or join the attempt already running on it.
     pub fn claim(&self, key: Key) -> Result<Claim, GuardError> {
         let mut map = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // A finished entry whose protection window has elapsed no longer
+        // answers for the key: the `OutcomeUnknown` TTL is a promise that the
+        // request is protected *for ten minutes*, not forever. Treat an
+        // expired entry as absent and drop it, so the claim below starts a
+        // fresh attempt.
+        let expired = matches!(
+            map.get(&key),
+            Some(Entry::Finished {
+                expires_at: Some(at),
+                ..
+            }) if self.now() >= *at
+        );
+        if expired {
+            map.remove(&key);
+        }
 
         match map.get(&key) {
             Some(Entry::Finished { outcome, .. }) => {
@@ -151,12 +192,13 @@ impl AttemptGuardRegistry {
                 // Full map: evict only an expired or safely finished entry.
                 // An in-flight entry is never evicted, and an OutcomeUnknown
                 // stays protected until its TTL elapses.
-                if map.len() >= MAX_ENTRIES && !Self::evict_one(&mut map) {
+                if map.len() >= MAX_ENTRIES && !Self::evict_one(&mut map, self.now()) {
                     return Err(GuardError::Full);
                 }
                 let (tx, _rx) = watch::channel(None);
                 let guard = AttemptGuard {
                     registry: self.inner.clone(),
+                    clock_offset_ms: self.clock_offset_ms.clone(),
                     key: key.clone(),
                     tx: tx.clone(),
                     finished: false,
@@ -171,8 +213,7 @@ impl AttemptGuardRegistry {
     /// Remove one entry that it is safe to evict. Returns `false` when every
     /// resident entry is either in flight or a still-protected
     /// `OutcomeUnknown`.
-    fn evict_one(map: &mut HashMap<Key, Entry>) -> bool {
-        let now = Instant::now();
+    fn evict_one(map: &mut HashMap<Key, Entry>, now: Instant) -> bool {
         let mut expired_victim: Option<Key> = None;
         let mut oldest_finished: Option<(Instant, Key)> = None;
 
@@ -209,6 +250,15 @@ impl AttemptGuardRegistry {
 }
 
 impl AttemptGuard {
+    /// Guard-local "now", from the same test-only shifted clock `claim` reads.
+    fn now(&self) -> Instant {
+        let offset = Duration::from_millis(
+            self.clock_offset_ms
+                .load(std::sync::atomic::Ordering::SeqCst),
+        );
+        Instant::now() + offset
+    }
+
     /// Mark that the first side effect is about to happen. From here on a
     /// drop (panic/abort) yields `OutcomeUnknown`, not `FailedBeforeExecution`.
     pub fn begin_effect(&mut self) {
@@ -243,7 +293,7 @@ impl AttemptGuard {
                     self.key.clone(),
                     Entry::Finished {
                         outcome: outcome.clone(),
-                        expires_at: Some(Instant::now() + UNKNOWN_TTL),
+                        expires_at: Some(self.now() + UNKNOWN_TTL),
                     },
                 );
             }
@@ -485,6 +535,67 @@ mod tests {
         match registry.claim(key(300)).unwrap() {
             Claim::Replay(AttemptOutcome::OutcomeUnknown) => {}
             other => panic!("unknown should still be protected, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_unknown_outcome_no_longer_replays() {
+        // TTL is a promise for ten minutes, not forever: once it elapses the
+        // same request must be allowed to run again instead of replaying a
+        // stale `OutcomeUnknown` for the rest of the process lifetime.
+        let registry = AttemptGuardRegistry::new();
+        let mut guard = match registry.claim(key(500)).unwrap() {
+            Claim::Own(g) => g,
+            _ => panic!(),
+        };
+        guard.begin_effect();
+        guard.finish(AttemptOutcome::OutcomeUnknown);
+
+        // Cross the TTL.
+        registry.advance_clock(UNKNOWN_TTL + Duration::from_secs(1));
+
+        match registry.claim(key(500)).unwrap() {
+            Claim::Own(_) => {}
+            other => panic!("expected a fresh attempt after expiry, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unexpired_unknown_outcome_still_replays() {
+        // One second short of the TTL: the entry is still protected and must
+        // replay, proving the check is on `expires_at` and not a blanket
+        // "never replay OutcomeUnknown".
+        let registry = AttemptGuardRegistry::new();
+        let mut guard = match registry.claim(key(501)).unwrap() {
+            Claim::Own(g) => g,
+            _ => panic!(),
+        };
+        guard.begin_effect();
+        guard.finish(AttemptOutcome::OutcomeUnknown);
+
+        registry.advance_clock(UNKNOWN_TTL - Duration::from_secs(1));
+
+        match registry.claim(key(501)).unwrap() {
+            Claim::Replay(AttemptOutcome::OutcomeUnknown) => {}
+            other => panic!("expected replay inside the TTL, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_done_outcome_has_no_expiry_and_always_replays() {
+        // `Done` entries carry `expires_at: None`; the expiry check must not
+        // release them, however far the clock has moved.
+        let registry = AttemptGuardRegistry::new();
+        let mut guard = match registry.claim(key(502)).unwrap() {
+            Claim::Own(g) => g,
+            _ => panic!(),
+        };
+        guard.finish(AttemptOutcome::Done(Ok("body".into())));
+        registry.advance_clock(UNKNOWN_TTL * 10);
+
+        match registry.claim(key(502)).unwrap() {
+            Claim::Replay(AttemptOutcome::Done(Ok(body))) => assert_eq!(body, "body"),
+            other => panic!("expected Done replay, got {other:?}"),
         }
     }
 }
