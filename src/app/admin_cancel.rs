@@ -109,6 +109,14 @@ pub async fn admin_cancel_action(
             // The bond locked (or another path closed the order) meanwhile.
             return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
         }
+        // Only notify after the CAS in `close_unpublished_maker_order`
+        // persisted the terminal `CanceledByAdmin` status.
+        crate::telegram::notify::spawn_notify_order(
+            pool,
+            my_keys,
+            order.id.to_string(),
+            crate::telegram::TradeEvent::Canceled,
+        );
         info!(
             "Order Id {}: unpublished maker-bond order cancelled by operator",
             order.id
@@ -270,6 +278,14 @@ pub async fn admin_cancel_action(
         .update(pool)
         .await
         .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    // The terminal `CanceledByAdmin` status is persisted; notify linked
+    // Telegram users before the best-effort DM fan-out below.
+    crate::telegram::notify::spawn_notify_order(
+        pool,
+        my_keys,
+        order.id.to_string(),
+        crate::telegram::TradeEvent::Canceled,
+    );
     // We create a Message for cancel
     let message = Message::new_order(
         Some(order.id),
@@ -413,6 +429,15 @@ async fn admin_cancel_pending_order(
         return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
     }
     info!("Order Id {}: pending order cancelled by operator", order.id);
+
+    // CAS committed the terminal `CanceledByAdmin` status; notify linked
+    // Telegram users only now.
+    crate::telegram::notify::spawn_notify_order(
+        pool,
+        my_keys,
+        order.id.to_string(),
+        crate::telegram::TradeEvent::Canceled,
+    );
 
     let maker = order.get_creator_pubkey().map_err(MostroInternalErr)?;
     enqueue_order_msg(
@@ -924,6 +949,10 @@ mod tests {
             result,
             Err(MostroInternalErr(ServiceError::LnNodeError(_)))
         ));
+        assert!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()).is_empty(),
+            "failed escrow cancel must not notify Telegram"
+        );
     }
 
     /// Full no-LND cancel path: a seller-initiated dispute with no hold
@@ -966,6 +995,11 @@ mod tests {
 
         let stored_order = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
         assert_eq!(stored_order.status, Status::CanceledByAdmin.to_string());
+        assert_eq!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()),
+            vec![crate::telegram::TradeEvent::Canceled],
+            "admin terminal cancel must notify Telegram once after persistence"
+        );
         let stored_dispute = Dispute::by_id(ctx.pool(), dispute_id)
             .await
             .unwrap()
@@ -1019,6 +1053,10 @@ mod tests {
 
         let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
         assert_eq!(stored.status, Status::CanceledByAdmin.to_string());
+        assert_eq!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()),
+            vec![crate::telegram::TradeEvent::Canceled]
+        );
         assert!(
             queued_actions_for(maker)
                 .await
@@ -1057,6 +1095,10 @@ mod tests {
         let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
         assert_eq!(stored.status, Status::Pending.to_string());
         assert!(queued_actions_for(maker).await.is_empty());
+        assert!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()).is_empty(),
+            "a refused admin cancel must not notify Telegram"
+        );
     }
 
     /// A prospective taker who has a bond in flight on the Pending order
@@ -1107,6 +1149,10 @@ mod tests {
         assert!(queued_actions_for(taker)
             .await
             .contains(&Action::AdminCanceled));
+        assert_eq!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()),
+            vec![crate::telegram::TradeEvent::Canceled]
+        );
     }
 
     /// `WaitingTakerBond` is the same pre-trade window as `Pending` (a
@@ -1153,6 +1199,10 @@ mod tests {
 
         let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
         assert_eq!(stored.status, Status::CanceledByAdmin.to_string());
+        assert_eq!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()),
+            vec![crate::telegram::TradeEvent::Canceled]
+        );
         let stored_bond = crate::app::bond::db::find_bond_by_id(ctx.pool(), bond.id)
             .await
             .unwrap()
@@ -1208,6 +1258,10 @@ mod tests {
         // Assert
         let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
         assert_eq!(stored.status, Status::CanceledByAdmin.to_string());
+        assert_eq!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()),
+            vec![crate::telegram::TradeEvent::Canceled]
+        );
         assert!(
             stored.event_id.is_empty(),
             "a never-published order must not get a NIP-33 event"
@@ -1251,6 +1305,10 @@ mod tests {
         let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
         assert_eq!(stored.status, Status::WaitingMakerBond.to_string());
         assert!(queued_actions_for(maker).await.is_empty());
+        assert!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()).is_empty(),
+            "a refused admin cancel must not notify Telegram"
+        );
     }
 
     /// A take that commits between the operator's read and the CAS wins:
@@ -1283,6 +1341,10 @@ mod tests {
             .unwrap();
         assert_eq!(stored.status, Status::WaitingPayment.to_string());
         assert!(queued_actions_for(maker).await.is_empty());
+        assert!(
+            crate::telegram::notify::test_capture::drain_for(&snapshot.id.to_string()).is_empty(),
+            "a CAS-loss admin cancel must not notify Telegram"
+        );
     }
 
     // ── tolerate_gone_hold_invoice ───────────────────────────────────────

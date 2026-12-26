@@ -927,6 +927,18 @@ async fn timeout_waiting_order<L: CancelLightning + bond::slash::SettleLightning
             // no-op (no duplicate notify).
             match order_updated.update(pool).await {
                 Ok(_) => {
+                    // A maker-responsible timeout persists `canceled`; only
+                    // after this successful write may Telegram announce it.
+                    // The taker-side timeout above resets to `pending` and
+                    // must not send a terminal cancel notification.
+                    if matches!(new_status, Status::Canceled) {
+                        crate::telegram::notify::spawn_notify_order(
+                            pool,
+                            keys,
+                            order_id.to_string(),
+                            crate::telegram::TradeEvent::Canceled,
+                        );
+                    }
                     // Phase 7: a maker-responsible timeout
                     // cancels the order outright, terminating
                     // its range chain — resolve the range
@@ -1175,6 +1187,14 @@ async fn enforce_escrow_deadline_pass(
                         continue;
                     }
                 };
+                // The terminal `canceled` status is persisted; notify linked
+                // Telegram users before the best-effort Nostr fan-out.
+                crate::telegram::notify::spawn_notify_order(
+                    pool,
+                    &keys,
+                    updated.id.to_string(),
+                    crate::telegram::TradeEvent::Canceled,
+                );
                 info!(
                     "escrow_deadline: order {} canceled — trade escrow reached its CLTV lifetime",
                     order.id
@@ -2492,6 +2512,11 @@ mod tests {
         let updated = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
         assert_eq!(updated.status, Status::Canceled.to_string());
         assert_eq!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()),
+            vec![crate::telegram::TradeEvent::Canceled],
+            "a terminal escrow-deadline cancel must notify Telegram once"
+        );
+        assert_eq!(
             escrow.canceled(),
             vec![order.hash.clone().unwrap()],
             "the hold invoice must be canceled proactively, before LND does it"
@@ -3343,6 +3368,11 @@ mod tests {
         assert_eq!(ln.canceled, vec![order.hash.clone().unwrap()]);
         let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
         assert_eq!(stored.status, Status::Canceled.to_string());
+        assert_eq!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()),
+            vec![crate::telegram::TradeEvent::Canceled],
+            "a maker-responsible timeout persists canceled and notifies Telegram once"
+        );
     }
 
     /// `add_invoice` holds the order while it activates the trade. The job

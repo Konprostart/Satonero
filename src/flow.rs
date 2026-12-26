@@ -439,6 +439,14 @@ pub async fn hold_invoice_canceled(
                     .update(pool)
                     .await
                     .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+                // The terminal `canceled` status is persisted; notify linked
+                // Telegram users before the best-effort Nostr fan-out.
+                crate::telegram::notify::spawn_notify_order(
+                    pool,
+                    my_keys,
+                    updated.id.to_string(),
+                    crate::telegram::TradeEvent::Canceled,
+                );
                 crate::scheduler::notify_users_canceled_order(
                     &updated,
                     &order,
@@ -960,6 +968,11 @@ mod tests {
             updated.status,
             Status::Canceled.to_string(),
             "an Active order whose escrow evaporated must stop looking live"
+        );
+        assert_eq!(
+            crate::telegram::notify::test_capture::drain_for(&updated.id.to_string()),
+            vec![crate::telegram::TradeEvent::Canceled],
+            "an Active order canceled by its escrow evaporating notifies Telegram once"
         );
     }
 
