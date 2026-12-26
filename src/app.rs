@@ -808,12 +808,7 @@ async fn telegram_dm_action(ctx: &AppContext, event: &UnwrappedMessage) -> Resul
     // app subscribed to the trade key without ever receiving the reply.
     // A failed reply must not fail the action: the token has already been
     // stored (or refused) by this point.
-    let out = Message::new_dm(
-        None,
-        request_id,
-        Action::SendDm,
-        Some(Payload::TextMessage(reply)),
-    );
+    let out = telegram_control_reply(event, reply);
     let payload = match out.as_json() {
         Ok(p) => p,
         Err(_) => return Ok(()),
@@ -830,6 +825,18 @@ async fn telegram_dm_action(ctx: &AppContext, event: &UnwrappedMessage) -> Resul
 /// DM from, not on the master identity that authorises the link row.
 fn telegram_reply_target(event: &UnwrappedMessage) -> nostr_sdk::prelude::PublicKey {
     event.sender
+}
+
+/// Builds the `SendDm` reply to a Telegram control message, echoing the
+/// incoming `request_id` so the client can correlate it with its request.
+fn telegram_control_reply(event: &UnwrappedMessage, reply: String) -> Message {
+    let request_id = event.message.get_inner_message_kind().request_id;
+    Message::new_dm(
+        None,
+        request_id,
+        Action::SendDm,
+        Some(Payload::TextMessage(reply)),
+    )
 }
 
 #[cfg(test)]
@@ -905,6 +912,41 @@ mod tests {
         let event = create_test_unwrapped_message();
         assert_ne!(event.sender, event.identity);
         assert_eq!(telegram_reply_target(&event), event.sender);
+    }
+
+    #[test]
+    fn telegram_control_reply_echoes_the_incoming_request_id() {
+        let identity = create_test_keys();
+        let trade = create_test_keys();
+        let request_id = 4_503_599_627_370_497_u64;
+        let incoming = Message::new_dm(
+            None,
+            Some(request_id),
+            Action::SendDm,
+            Some(Payload::TextMessage(
+                r#"{"satonero_telegram":"v1","op":"status"}"#.to_string(),
+            )),
+        );
+        let event = UnwrappedMessage {
+            message: incoming,
+            signature: None,
+            sender: trade.public_key(),
+            identity: identity.public_key(),
+            created_at: Timestamp::now(),
+        };
+
+        let out = telegram_control_reply(&event, r#"{"ok":true}"#.to_string());
+        let kind = out.get_inner_message_kind();
+        assert_eq!(kind.request_id, Some(request_id));
+        assert_eq!(kind.action, Action::SendDm);
+        assert!(matches!(kind.get_payload(), Some(Payload::TextMessage(_))));
+
+        // The id must survive the JSON wire format the reply is sent over.
+        let round_trip = Message::from_json(&out.as_json().unwrap()).unwrap();
+        assert_eq!(
+            round_trip.get_inner_message_kind().request_id,
+            Some(request_id)
+        );
     }
 
     #[test]
