@@ -46,17 +46,6 @@ pub async fn fiat_sent_action(
         reputation: None,
     };
 
-    // Telegram: the seller must now check their bank and release. This is the
-    // single most time-sensitive event in the trade, so it is dispatched off
-    // the trade path as soon as the status changed, deduped per
-    // (order, event, chat), and never fatal.
-    crate::telegram::notify::spawn_notify_order(
-        pool,
-        my_keys,
-        order_updated.id.to_string(),
-        crate::telegram::TradeEvent::FiatSent,
-    );
-
     // Notify seller that fiat was sent
     enqueue_order_msg(
         None,
@@ -99,6 +88,17 @@ pub async fn fiat_sent_action(
         .update(pool)
         .await
         .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+
+    // Telegram: the seller must now check their bank and release. Notify only
+    // after `fiat-sent` is durably persisted, so a failed DB write never
+    // announces a status the order does not have. Dispatched off the trade
+    // path, deduped per (order, event, chat), and never fatal.
+    crate::telegram::notify::spawn_notify_order(
+        pool,
+        my_keys,
+        order.id.to_string(),
+        crate::telegram::TradeEvent::FiatSent,
+    );
 
     Ok(())
 }
@@ -205,6 +205,10 @@ mod tests {
 
         // Assert
         assert!(matches!(result, Err(MostroCantDo(_))));
+        assert!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()).is_empty(),
+            "invalid status must not notify Telegram"
+        );
     }
 
     #[tokio::test]
@@ -230,6 +234,10 @@ mod tests {
             result,
             Err(MostroCantDo(CantDoReason::InvalidPubkey))
         ));
+        assert!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()).is_empty(),
+            "invalid sender must not notify Telegram"
+        );
     }
 
     #[tokio::test]
@@ -255,6 +263,10 @@ mod tests {
             result,
             Err(MostroInternalErr(ServiceError::InvalidPayload))
         ));
+        assert!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()).is_empty(),
+            "invalid next-trade payload must not notify Telegram"
+        );
     }
 
     #[tokio::test]
@@ -288,6 +300,11 @@ mod tests {
             .filter(|action| *action == Action::FiatSentOk)
             .count();
         assert_eq!(fiat_sent_oks, 2);
+        assert_eq!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()),
+            vec![crate::telegram::TradeEvent::FiatSent],
+            "a persisted fiat-sent status must notify Telegram once"
+        );
     }
 
     #[tokio::test]
@@ -319,5 +336,85 @@ mod tests {
         assert_eq!(db_order.status, Status::FiatSent.to_string());
         assert_eq!(db_order.next_trade_pubkey, Some(next_trade.to_string()));
         assert_eq!(db_order.next_trade_index, Some(7));
+        assert_eq!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()),
+            vec![crate::telegram::TradeEvent::FiatSent]
+        );
+    }
+
+    #[tokio::test]
+    async fn fiat_sent_action_does_not_notify_when_persist_fails() {
+        init_global_config();
+        // A single connection so PRAGMA query_only applies to the handler.
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!().run(&pool).await.unwrap();
+        let ctx = build_ctx(&pool);
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let order = active_sell_order(seller, buyer)
+            .create(&pool)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA query_only = ON")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let event = create_unwrapped_message_with_pubkey(buyer);
+        let msg = fiat_sent_message(order.id, None);
+        let my_keys = Keys::generate();
+
+        let result = fiat_sent_action(&ctx, msg, &event, &my_keys).await;
+
+        assert!(
+            matches!(
+                result,
+                Err(MostroInternalErr(ServiceError::DbAccessError(_)))
+            ),
+            "read-only DB must fail the status persist: {result:?}"
+        );
+        let stored = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Active.to_string());
+        assert!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()).is_empty(),
+            "failed persistence must not notify Telegram"
+        );
+    }
+
+    #[tokio::test]
+    async fn replayed_fiat_sent_does_not_spawn_a_second_telegram_notification() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let order = active_sell_order(seller, buyer)
+            .create(&pool)
+            .await
+            .unwrap();
+        let event = create_unwrapped_message_with_pubkey(buyer);
+        let my_keys = Keys::generate();
+
+        let first =
+            fiat_sent_action(&ctx, fiat_sent_message(order.id, None), &event, &my_keys).await;
+        assert!(first.is_ok(), "first fiat-sent must succeed: {first:?}");
+        assert_eq!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()),
+            vec![crate::telegram::TradeEvent::FiatSent]
+        );
+
+        let replay =
+            fiat_sent_action(&ctx, fiat_sent_message(order.id, None), &event, &my_keys).await;
+        assert!(
+            matches!(replay, Err(MostroCantDo(_))),
+            "replayed fiat-sent must be refused: {replay:?}"
+        );
+        assert!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()).is_empty(),
+            "replayed fiat-sent must not spawn a second Telegram notification"
+        );
     }
 }
