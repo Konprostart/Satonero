@@ -340,9 +340,14 @@ pub async fn identity_for_order(
     let row: Option<Row> = sqlx::query_as(
         "SELECT master_buyer_pubkey, master_seller_pubkey,
                 buyer_pubkey, seller_pubkey
-         FROM orders WHERE id = ?1",
+         FROM orders WHERE id = ?1 OR id = ?2",
     )
     .bind(order_id)
+    // Production SQLite rows store `orders.id` as SQLx's 16-byte UUID BLOB
+    // (`Uuid::as_bytes()`), while older/test fixtures use a TEXT UUID. Match
+    // both: the TEXT bind keeps legacy rows working, and the Uuid bind
+    // reproduces the exact BLOB encoding used by the rest of the daemon.
+    .bind(uuid::Uuid::parse_str(order_id).ok())
     .fetch_optional(pool)
     .await
     .map_err(db_err)?;
@@ -860,5 +865,88 @@ mod tests {
         let linked = get_link(&pool, "alice").await.unwrap().unwrap();
         assert_eq!(linked.chat_id, Some(6666));
         assert_eq!(linked.state, STATE_LINKED);
+    }
+}
+
+#[cfg(test)]
+mod order_identity_tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    async fn orders_pool() -> Pool<Sqlite> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE orders (
+                id char(36) PRIMARY KEY NOT NULL,
+                master_buyer_pubkey char(64),
+                master_seller_pubkey char(64),
+                buyer_pubkey char(64),
+                seller_pubkey char(64)
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool
+    }
+
+    /// Production stores `orders.id` through SQLx's Uuid encoder, which is a
+    /// 16-byte BLOB (`Uuid::as_bytes()`), not a hyphenated TEXT value.
+    #[tokio::test]
+    async fn identity_lookup_finds_a_blob_uuid_order() {
+        let pool = orders_pool().await;
+        let id = uuid::Uuid::new_v4();
+        sqlx::query("INSERT INTO orders (id, master_seller_pubkey) VALUES (?1, ?2)")
+            .bind(id)
+            .bind("seller-identity")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let stored: String = sqlx::query_scalar("SELECT typeof(id) FROM orders")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, "blob");
+
+        let identities = identity_for_order(&pool, &id.to_string()).await.unwrap();
+        assert_eq!(identities, vec!["seller-identity".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn identity_lookup_keeps_a_text_uuid_order_working() {
+        let pool = orders_pool().await;
+        let id = uuid::Uuid::new_v4();
+        sqlx::query("INSERT INTO orders (id, master_seller_pubkey) VALUES (?1, ?2)")
+            .bind(id.to_string())
+            .bind("text-seller")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let stored: String = sqlx::query_scalar("SELECT typeof(id) FROM orders")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, "text");
+
+        let identities = identity_for_order(&pool, &id.to_string()).await.unwrap();
+        assert_eq!(identities, vec!["text-seller".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn identity_lookup_returns_empty_for_unknown_orders() {
+        let pool = orders_pool().await;
+        let missing = uuid::Uuid::new_v4();
+        assert!(identity_for_order(&pool, &missing.to_string())
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(identity_for_order(&pool, "not-a-uuid")
+            .await
+            .unwrap()
+            .is_empty());
     }
 }

@@ -482,4 +482,53 @@ mod tests {
         assert_eq!(sent, 0);
         assert!(calls.lock().unwrap().is_empty());
     }
+
+    /// Production stores `orders.id` as a 16-byte UUID BLOB. A synthetic order
+    /// in that exact shape must still flow through the real notification
+    /// pipeline (identity lookup, claim, token decrypt, sender).
+    #[tokio::test]
+    async fn blob_uuid_order_flows_through_the_notification_pipeline() {
+        let (pool, keys) = setup().await;
+        let order_id = uuid::Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO orders (id, master_buyer_pubkey, master_seller_pubkey)
+             VALUES (?1, 'buyer', 'seller')",
+        )
+        .bind(order_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let stored: String = sqlx::query_scalar("SELECT typeof(id) FROM orders WHERE id = ?1")
+            .bind(order_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, "blob");
+
+        let calls: Arc<Mutex<Vec<(i64, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_for_send = calls.clone();
+        let sent = notify_order_with(
+            &pool,
+            &keys,
+            &order_id.to_string(),
+            TradeEvent::Taken,
+            move |_token, chat_id, text| {
+                let calls = calls_for_send.clone();
+                async move {
+                    calls.lock().unwrap().push((chat_id, text));
+                    Ok::<(), api::TelegramError>(())
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        let delivered = calls.lock().unwrap().clone();
+        assert_eq!(sent, 2);
+        assert_eq!(delivered.len(), 2);
+        for (_chat_id, text) in delivered {
+            assert!(text.contains("Your order was taken"));
+            assert!(text.contains(&order_id.to_string()[..8]));
+        }
+    }
 }
