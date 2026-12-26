@@ -201,6 +201,21 @@ pub async fn hold_invoice_paid(
         return Ok(());
     }
 
+    // SELL activation reaches `Active` here when the buyer's payout invoice
+    // was already available as the hold invoice settled. Notify only after
+    // the transition persisted, and only for `Active`: the BUY path stays
+    // `WaitingBuyerInvoice` here and its Taken notice comes from
+    // `add_invoice` once the buyer supplies a payout invoice, so the two
+    // paths never emit the same event twice.
+    if matches!(status, Status::Active) {
+        crate::telegram::notify::spawn_notify_order(
+            pool,
+            my_keys,
+            order.id.to_string(),
+            crate::telegram::TradeEvent::Taken,
+        );
+    }
+
     for (action, payload, destination) in pending_msgs {
         enqueue_order_msg(
             request_id,
@@ -1708,5 +1723,148 @@ mod tests {
                 Some(expected_payout_hash().as_str())
             );
         }
+    }
+
+    #[tokio::test]
+    async fn sell_activation_spawns_the_taken_notification_after_persisting() {
+        init_global_settings();
+        let pool = create_migrated_pool().await;
+        let hash = "a1".repeat(32);
+        let buyer = create_test_keys().public_key().to_string();
+        let seller = create_test_keys().public_key().to_string();
+        let order = insert_order_with_hash(
+            &pool,
+            &hash,
+            Status::WaitingPayment,
+            Some("lnbcrt1invoice".to_string()),
+            Some(buyer),
+            Some(seller),
+            None,
+        )
+        .await;
+
+        let result = hold_invoice_paid(&hash, Some(1), &pool, &create_test_keys()).await;
+        assert!(result.is_ok(), "sell activation must succeed: {result:?}");
+
+        let updated = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
+        assert_eq!(updated.status, Status::Active.to_string());
+        assert!(updated.invoice_held_at > 0);
+
+        let events = crate::telegram::notify::test_capture::drain_for(&order.id.to_string());
+        assert_eq!(events, vec![crate::telegram::TradeEvent::Taken]);
+    }
+
+    #[tokio::test]
+    async fn failed_activation_does_not_spawn_the_taken_notification() {
+        init_global_settings();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(":memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let hash = "a2".repeat(32);
+        let buyer = create_test_keys().public_key().to_string();
+        let seller = create_test_keys().public_key().to_string();
+        let order = insert_order_with_hash(
+            &pool,
+            &hash,
+            Status::WaitingPayment,
+            Some("lnbcrt1invoice".to_string()),
+            Some(buyer),
+            Some(seller),
+            None,
+        )
+        .await;
+        sqlx::query("PRAGMA query_only = ON")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let result = hold_invoice_paid(&hash, Some(1), &pool, &create_test_keys()).await;
+        assert!(result.is_ok(), "lost write is not the caller's to retry");
+
+        let after = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
+        assert_eq!(after.status, Status::WaitingPayment.to_string());
+        assert_eq!(after.invoice_held_at, 0);
+        assert!(crate::telegram::notify::test_capture::drain_for(&order.id.to_string()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn replayed_active_event_does_not_spawn_a_second_taken_notification() {
+        init_global_settings();
+        let pool = create_migrated_pool().await;
+        let hash = "a3".repeat(32);
+        let buyer = create_test_keys().public_key().to_string();
+        let seller = create_test_keys().public_key().to_string();
+        let order = insert_order_with_hash(
+            &pool,
+            &hash,
+            Status::WaitingPayment,
+            Some("lnbcrt1invoice".to_string()),
+            Some(buyer),
+            Some(seller),
+            None,
+        )
+        .await;
+        let keys = create_test_keys();
+
+        assert!(hold_invoice_paid(&hash, Some(1), &pool, &keys)
+            .await
+            .is_ok());
+        assert_eq!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()),
+            vec![crate::telegram::TradeEvent::Taken]
+        );
+        let stamp = crate::db::find_order_by_hash(&pool, &hash)
+            .await
+            .unwrap()
+            .invoice_held_at;
+        assert!(stamp > 0);
+
+        // LND replays Accepted on every resubscribe.
+        assert!(hold_invoice_paid(&hash, Some(1), &pool, &keys)
+            .await
+            .is_ok());
+        assert!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()).is_empty(),
+            "a replay must not spawn a second Taken notification"
+        );
+        assert_eq!(
+            crate::db::find_order_by_hash(&pool, &hash)
+                .await
+                .unwrap()
+                .invoice_held_at,
+            stamp
+        );
+    }
+
+    #[tokio::test]
+    async fn buy_flow_stays_waiting_for_invoice_and_spawns_no_taken_here() {
+        init_global_settings();
+        let pool = create_migrated_pool().await;
+        let hash = "a4".repeat(32);
+        let buyer = create_test_keys().public_key().to_string();
+        let seller = create_test_keys().public_key().to_string();
+        let master_buyer = create_test_keys().public_key().to_string();
+        let order = insert_order_with_hash(
+            &pool,
+            &hash,
+            Status::WaitingBuyerInvoice,
+            None,
+            Some(buyer),
+            Some(seller),
+            Some(master_buyer),
+        )
+        .await;
+
+        let result = hold_invoice_paid(&hash, None, &pool, &create_test_keys()).await;
+        assert!(result.is_ok(), "buy path must succeed: {result:?}");
+        let updated = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
+        assert_eq!(updated.status, Status::WaitingBuyerInvoice.to_string());
+        assert!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()).is_empty(),
+            "BUY orders are notified later by add_invoice, not from hold_invoice_paid"
+        );
     }
 }

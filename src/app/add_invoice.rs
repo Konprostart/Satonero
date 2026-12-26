@@ -841,4 +841,38 @@ mod tests {
         let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
         assert_eq!(stored.status, Status::Active.to_string());
     }
+
+    /// BUY path: the seller pays the hold invoice first, so the order parks
+    /// at `waiting-buyer-invoice`; once the buyer adds a payout invoice,
+    /// `add_invoice` activates it and must keep spawning the Taken notice.
+    #[tokio::test]
+    async fn buy_activation_still_spawns_taken_from_add_invoice() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+
+        let mut order = waiting_invoice_sell_order(seller, buyer);
+        order.kind = mostro_core::order::Kind::Buy.to_string();
+        order.creator_pubkey = buyer.to_string();
+        order.preimage = Some("deadbeef".to_string());
+        order.hash = Some("cafebabe".to_string());
+        let order = order.create(ctx.pool()).await.unwrap();
+
+        let event = buyer_event(buyer);
+        let result = add_invoice_action(
+            &ctx,
+            add_invoice_msg(order.id),
+            &event,
+            &Keys::generate(),
+            &mut escrow_held(),
+        )
+        .await;
+        assert!(result.is_ok(), "buy activation must succeed: {result:?}");
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Active.to_string());
+
+        let events = crate::telegram::notify::test_capture::drain_for(&order.id.to_string());
+        assert_eq!(events, vec![crate::telegram::TradeEvent::Taken]);
+    }
 }

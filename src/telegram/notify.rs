@@ -91,11 +91,40 @@ pub fn spawn_notify_order(
     let pool = pool.clone();
     let node_keys = node_keys.clone();
     let order_id = order_id.into();
+    #[cfg(test)]
+    test_capture::record(&order_id, event);
     tokio::spawn(async move {
         if let Err(e) = notify_order(&pool, &node_keys, &order_id, event).await {
             warn!("telegram: notification skipped for order {order_id}: {e}");
         }
     });
+}
+
+#[cfg(test)]
+pub(crate) mod test_capture {
+    //! Test-only recorder for `spawn_notify_order` call-sites. Production
+    //! spawning and delivery are untouched; flow tests assert which event a
+    //! handler dispatched without any Telegram network call.
+
+    use super::TradeEvent;
+    use std::sync::Mutex;
+
+    static SPAWNED: Mutex<Vec<(String, TradeEvent)>> = Mutex::new(Vec::new());
+
+    pub(crate) fn record(order_id: &str, event: TradeEvent) {
+        SPAWNED.lock().unwrap().push((order_id.to_string(), event));
+    }
+
+    pub(crate) fn drain_for(order_id: &str) -> Vec<TradeEvent> {
+        let mut spawned = SPAWNED.lock().unwrap();
+        let matching: Vec<TradeEvent> = spawned
+            .iter()
+            .filter(|(id, _)| id == order_id)
+            .map(|(_, event)| *event)
+            .collect();
+        spawned.retain(|(id, _)| id != order_id);
+        matching
+    }
 }
 
 /// Core notification loop with an injectable sender seam for tests. Production
