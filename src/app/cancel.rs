@@ -221,6 +221,14 @@ async fn cancel_cooperative_execution_step_2<L: CancelLightning + Send>(
         .update(pool)
         .await
         .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    // The terminal status is persisted; tell linked Telegram users once per
+    // order. Best-effort and detached from the trade path.
+    crate::telegram::notify::spawn_notify_order(
+        pool,
+        my_keys,
+        order.id.to_string(),
+        crate::telegram::TradeEvent::Canceled,
+    );
     // Publish a replaceable nostr event reflecting the new status and persist the mapping.
     update_order_event(my_keys, Status::CooperativelyCanceled, &order)
         .await
@@ -335,6 +343,10 @@ async fn cancel_order_by_taker<L: CancelLightning + Send>(
     ln_client: &mut L,
     taker_pubkey: PublicKey,
 ) -> Result<(), MostroError> {
+    // A taker cancel is a scoped withdrawal that leaves the order alive: it
+    // either releases only this taker's bond (other rivals keep racing) or
+    // resets the order to `Pending` for republication. It is never a terminal
+    // `Canceled` state, so no Telegram `Canceled` notification is sent here.
     let order_id = order.id;
     let sender_str = event.sender.to_string();
 
@@ -573,6 +585,14 @@ async fn cancel_pending_order_from_maker(
             )));
         }
     }
+    // CAS committed the terminal `Canceled` status: notify linked Telegram
+    // users only now, never if the take won or another path closed the order.
+    crate::telegram::notify::spawn_notify_order(
+        pool,
+        my_keys,
+        order.id.to_string(),
+        crate::telegram::TradeEvent::Canceled,
+    );
     // We create a Message for cancel
     enqueue_order_msg(
         request_id,
@@ -636,6 +656,7 @@ async fn cancel_waiting_maker_bond_order(
     pool: &Pool<Sqlite>,
     event: &UnwrappedMessage,
     order: &Order,
+    my_keys: &Keys,
     request_id: Option<u64>,
 ) -> Result<(), MostroError> {
     order
@@ -658,6 +679,14 @@ async fn cancel_waiting_maker_bond_order(
     if !closed {
         return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
     }
+    // The CAS in `close_unpublished_maker_order` persisted the terminal
+    // `Canceled` status; only now is the Telegram notification justified.
+    crate::telegram::notify::spawn_notify_order(
+        pool,
+        my_keys,
+        order.id.to_string(),
+        crate::telegram::TradeEvent::Canceled,
+    );
     Ok(())
 }
 
@@ -763,7 +792,7 @@ async fn cancel_action_generic<L: CancelLightning + Send>(
     // Route to the appropriate cancellation flow based on active vs not-active states.
     match order.get_order_status().map_err(MostroInternalErr)? {
         Status::WaitingMakerBond => {
-            cancel_waiting_maker_bond_order(pool, event, &order, request_id).await?
+            cancel_waiting_maker_bond_order(pool, event, &order, my_keys, request_id).await?
         }
         Status::WaitingPayment | Status::WaitingBuyerInvoice => {
             cancel_not_active_order(pool, event, order, my_keys, request_id, ln_client).await?
@@ -1269,6 +1298,10 @@ mod tests {
         let after = Order::by_id(&pool, snapshot.id).await.unwrap().unwrap();
         assert_eq!(after.status, Status::Canceled.to_string());
         assert_eq!(
+            crate::telegram::notify::test_capture::drain_for(&snapshot.id.to_string()),
+            vec![crate::telegram::TradeEvent::Canceled]
+        );
+        assert_eq!(
             after.buyer_pubkey.as_deref(),
             Some(taker.to_string().as_str()),
             "the promoted taker context must survive the maker's cancel"
@@ -1315,6 +1348,10 @@ mod tests {
         let after = Order::by_id(&pool, snapshot.id).await.unwrap().unwrap();
         assert_eq!(after.status, Status::WaitingPayment.to_string());
         assert_eq!(after.hash.as_deref(), Some("ab".repeat(32).as_str()));
+        assert!(
+            crate::telegram::notify::test_capture::drain_for(&snapshot.id.to_string()).is_empty(),
+            "a CAS-loss cancel must not notify Telegram that the order died"
+        );
     }
 
     /// Phase 1 fix: a taker who took a `Pending` order but hasn't paid
@@ -1478,6 +1515,10 @@ mod tests {
                 ),
                 "status {status} must short-circuit as already canceled"
             );
+            assert!(
+                crate::telegram::notify::test_capture::drain_for(&order.id.to_string()).is_empty(),
+                "an already terminal order must not emit a second Telegram cancel"
+            );
         }
     }
 
@@ -1510,6 +1551,11 @@ mod tests {
         assert_eq!(
             order_by_id(ctx.pool(), order.id).await.status,
             Status::Canceled.to_string()
+        );
+        assert_eq!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()),
+            vec![crate::telegram::TradeEvent::Canceled],
+            "a terminal pending maker cancel must notify Telegram once"
         );
         assert!(
             queued_actions_for(maker).await.contains(&Action::Canceled),
@@ -1566,6 +1612,10 @@ mod tests {
         assert_eq!(remaining.len(), 1, "only the sender's bond is released");
         assert_eq!(remaining[0].pubkey, rival_taker.to_string());
         assert!(queued_actions_for(taker).await.contains(&Action::Canceled));
+        assert!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()).is_empty(),
+            "scoped taker withdrawal leaves the order waiting, so no Telegram cancel"
+        );
     }
 
     #[tokio::test]
@@ -1612,6 +1662,10 @@ mod tests {
         assert!(
             queued_actions_for(maker).await.contains(&Action::NewOrder),
             "the creator must see the republished order"
+        );
+        assert!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()).is_empty(),
+            "taker cancel resets to Pending, not a terminal cancel"
         );
     }
 
@@ -1679,6 +1733,10 @@ mod tests {
         );
         assert!(queued_actions_for(maker).await.contains(&Action::Canceled));
         assert!(queued_actions_for(taker).await.contains(&Action::Canceled));
+        assert_eq!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()),
+            vec![crate::telegram::TradeEvent::Canceled]
+        );
     }
 
     #[tokio::test]
@@ -1711,6 +1769,10 @@ mod tests {
         assert_eq!(after.status, Status::Pending.to_string());
         assert!(after.hash.is_none());
         assert!(after.buyer_pubkey.is_none());
+        assert!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()).is_empty(),
+            "republishing a reset order must not send a Telegram cancel"
+        );
     }
 
     /// A cancel racing the seller's payment must not void the escrow: the
@@ -2215,6 +2277,11 @@ mod tests {
             order_by_id(ctx.pool(), order.id).await.status,
             Status::CooperativelyCanceled.to_string()
         );
+        assert_eq!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()),
+            vec![crate::telegram::TradeEvent::Canceled],
+            "cooperative cancel persists a terminal state and notifies Telegram once"
+        );
         let dispute = crate::db::find_dispute_by_order_id(ctx.pool(), order.id)
             .await
             .unwrap();
@@ -2356,6 +2423,11 @@ mod tests {
         let after = order_by_id(ctx.pool(), order.id).await;
         assert_eq!(after.status, Status::Canceled.to_string());
         assert_eq!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()),
+            vec![crate::telegram::TradeEvent::Canceled],
+            "closing a WaitingMakerBond order is a terminal cancel and notifies once"
+        );
+        assert_eq!(
             after.event_id, order.event_id,
             "a never-published order must not get an event"
         );
@@ -2438,13 +2510,19 @@ mod tests {
         let event = create_unwrapped_message_with_pubkey(maker);
 
         // Act
-        let result = cancel_waiting_maker_bond_order(&pool, &event, &stale, Some(1)).await;
+        let result =
+            cancel_waiting_maker_bond_order(&pool, &event, &stale, &Keys::generate(), Some(1))
+                .await;
 
         // Assert
         assert!(matches!(
             result,
             Err(MostroCantDo(CantDoReason::NotAllowedByStatus))
         ));
+        assert!(
+            crate::telegram::notify::test_capture::drain_for(&stale.id.to_string()).is_empty(),
+            "a lost maker-bond cancel must not send a Telegram cancel"
+        );
         assert_eq!(
             order_by_id(&pool, stale.id).await.status,
             Status::Pending.to_string()
@@ -2476,13 +2554,19 @@ mod tests {
         let event = create_unwrapped_message_with_pubkey(maker);
 
         // Act
-        let result = cancel_waiting_maker_bond_order(&pool, &event, &order, Some(1)).await;
+        let result =
+            cancel_waiting_maker_bond_order(&pool, &event, &order, &Keys::generate(), Some(1))
+                .await;
 
         // Assert
         assert!(matches!(
             result,
             Err(MostroCantDo(CantDoReason::NotAllowedByStatus))
         ));
+        assert!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()).is_empty(),
+            "a refused maker-bond cancel must not send a Telegram cancel"
+        );
         assert_eq!(
             order_by_id(&pool, order.id).await.status,
             Status::WaitingMakerBond.to_string()
@@ -2494,6 +2578,107 @@ mod tests {
         assert!(
             queued_actions_for(maker).await.is_empty(),
             "a refused cancel must not tell the maker the order is canceled"
+        );
+    }
+
+    #[tokio::test]
+    async fn replayed_terminal_cancel_does_not_spawn_a_second_telegram_notification() {
+        set_global_config();
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let maker = Keys::generate().public_key();
+        let taker = Keys::generate().public_key();
+        let my_keys = Keys::generate();
+
+        let mut order = create_pending_order(maker, taker);
+        order.status = Status::WaitingPayment.to_string();
+        order.hash = Some("stub-hold-invoice-hash".to_string());
+        let order = order.create(ctx.pool()).await.unwrap();
+        let event = create_unwrapped_message_with_pubkey(maker);
+
+        let first = cancel_action_generic(
+            &ctx,
+            cancel_msg(order.id),
+            &event,
+            &my_keys,
+            &mut StubLnClient,
+        )
+        .await;
+        assert!(first.is_ok(), "first cancel must succeed: {first:?}");
+        assert_eq!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()),
+            vec![crate::telegram::TradeEvent::Canceled]
+        );
+
+        let replay = cancel_action_generic(
+            &ctx,
+            cancel_msg(order.id),
+            &event,
+            &my_keys,
+            &mut StubLnClient,
+        )
+        .await;
+        assert!(
+            matches!(
+                replay,
+                Err(MostroCantDo(CantDoReason::OrderAlreadyCanceled))
+            ),
+            "a replayed cancel must be refused: {replay:?}"
+        );
+        assert!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()).is_empty(),
+            "a replayed cancel must not spawn a second Telegram notification"
+        );
+    }
+
+    #[tokio::test]
+    async fn cooperative_cancel_does_not_notify_when_terminal_persist_fails() {
+        // A single connection so PRAGMA query_only applies to the handler.
+        let pool = Arc::new(
+            sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect("sqlite::memory:")
+                .await
+                .unwrap(),
+        );
+        sqlx::migrate!("./migrations")
+            .run(pool.as_ref())
+            .await
+            .unwrap();
+        let ctx = build_ctx(pool.clone());
+        let maker = Keys::generate().public_key();
+        let taker = Keys::generate().public_key();
+
+        let mut order = create_pending_order(maker, taker);
+        order.status = Status::Dispute.to_string();
+        order.cancel_initiator_pubkey = Some(taker.to_string());
+        order.buyer_dispute = true;
+        order.hash = Some("stub-hold-invoice-hash".to_string());
+        let order = order.create(ctx.pool()).await.unwrap();
+        Dispute::new(order.id, order.status.clone())
+            .create(ctx.pool())
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA query_only = ON")
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+        let event = create_unwrapped_message_with_pubkey(maker);
+        let result = cancel_action_generic(
+            &ctx,
+            cancel_msg(order.id),
+            &event,
+            &Keys::generate(),
+            &mut StubLnClient,
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "read-only DB must make the terminal persist fail: {result:?}"
+        );
+        assert!(
+            crate::telegram::notify::test_capture::drain_for(&order.id.to_string()).is_empty(),
+            "no Telegram cancel may be sent when the terminal DB write fails"
         );
     }
 
