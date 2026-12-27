@@ -83,6 +83,12 @@ async fn main() -> Result<()> {
         exit(1);
     };
 
+    // Install the durable Telegram outbox schema exactly once at boot, before
+    // Nostr events, the scheduler, or the outbox worker can start. This must
+    // stay out of `db::connect()`: that helper is also called by
+    // `show_hold_invoice()` in the trading path.
+    crate::telegram::outbox::ensure_telegram_outbox_schema(get_db_pool().as_ref()).await?;
+
     // Serbero, the dispute assistant: the configured key must be a read-only
     // solver. Registered here when it has no row yet; any other kind of row
     // is left untouched and stops the boot (docs/SOLVER_PERMISSION_LEVELS.md).
