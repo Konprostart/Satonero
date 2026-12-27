@@ -512,6 +512,8 @@ pub async fn connect() -> Result<Arc<Pool<Sqlite>>, MostroError> {
                             return Err(e);
                         }
 
+                        crate::telegram::outbox::ensure_telegram_outbox_schema(&pool).await?;
+
                         pool
                     }
                     Err(e) => {
@@ -580,6 +582,8 @@ pub async fn connect() -> Result<Arc<Pool<Sqlite>>, MostroError> {
             );
             return Err(e);
         }
+
+        crate::telegram::outbox::ensure_telegram_outbox_schema(&conn).await?;
 
         conn
     };

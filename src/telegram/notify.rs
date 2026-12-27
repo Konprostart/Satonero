@@ -1,19 +1,23 @@
-//! Outbound Telegram notifications for trade events.
-//!
-//! Every send is gated twice: the user must have a linked `chat_id`, and the
-//! `(order_id, event, chat_id)` pair must not already have been sent (see
-//! [`super::db::claim_notification`]). A Telegram failure releases that
-//! recipient's claim and is logged — it never propagates into the trading path.
+//! Trade-event definitions and the wake-only compatibility shim for the
+//! durable Telegram outbox. Delivery lives in `super::outbox`; nothing in the
+//! trading path sends to Telegram directly.
 
+#[cfg(test)]
 use std::collections::HashSet;
+#[cfg(test)]
 use std::future::Future;
 
-use mostro_core::error::MostroError::{self};
+#[cfg(test)]
+use mostro_core::error::MostroError;
 use sqlx::{Pool, Sqlite};
+#[cfg(test)]
 use tracing::{info, warn};
 
+#[cfg(test)]
 use super::api;
+#[cfg(test)]
 use super::crypto;
+#[cfg(test)]
 use super::db;
 
 /// Trade events worth a push. The payload text is deliberately coarse: the
@@ -42,7 +46,17 @@ impl TradeEvent {
         }
     }
 
-    fn line(self) -> &'static str {
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "taken" => Some(TradeEvent::Taken),
+            "fiat-sent" => Some(TradeEvent::FiatSent),
+            "success" => Some(TradeEvent::Success),
+            "canceled" => Some(TradeEvent::Canceled),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn line(self) -> &'static str {
         match self {
             TradeEvent::NewOrder => "New order available",
             TradeEvent::Taken => "Your order was taken",
@@ -55,49 +69,23 @@ impl TradeEvent {
     }
 }
 
-/// Notifies every participant of `order_id` who has a linked bot.
+/// Wakes the durable outbox worker after a persisted status change.
 ///
-/// Best-effort by design: nothing here may fail a trade. Errors are logged
-/// without the token.
-pub async fn notify_order(
-    pool: &Pool<Sqlite>,
-    node_keys: &nostr_sdk::prelude::Keys,
-    order_id: &str,
-    event: TradeEvent,
-) -> Result<usize, MostroError> {
-    notify_order_with(
-        pool,
-        node_keys,
-        order_id,
-        event,
-        |token, chat_id, text| async move { api::send_message(&token, chat_id, &text).await },
-    )
-    .await
-}
-
-/// Schedules a best-effort notification pass without delaying the trade
-/// handler that emitted the event.
-///
-/// Telegram calls can take up to the HTTP timeout per recipient; awaiting
-/// them from a trading path would let a Telegram outage slow or block trades.
-/// The spawned task logs every failure and never propagates an error into
-/// trading.
+/// The trigger has already enqueued the notification in the same transaction
+/// as the `orders` write. This compatibility shim never sends to Telegram and
+/// keeps the existing call sites latency-friendly; the worker also polls.
 pub fn spawn_notify_order(
     pool: &Pool<Sqlite>,
     node_keys: &nostr_sdk::prelude::Keys,
     order_id: impl Into<String>,
     event: TradeEvent,
 ) {
-    let pool = pool.clone();
-    let node_keys = node_keys.clone();
+    let _ = (pool, node_keys);
     let order_id = order_id.into();
     #[cfg(test)]
     test_capture::record(&order_id, event);
-    tokio::spawn(async move {
-        if let Err(e) = notify_order(&pool, &node_keys, &order_id, event).await {
-            warn!("telegram: notification skipped for order {order_id}: {e}");
-        }
-    });
+    let _ = (order_id, event);
+    super::outbox::wake();
 }
 
 #[cfg(test)]
@@ -127,8 +115,9 @@ pub(crate) mod test_capture {
     }
 }
 
-/// Core notification loop with an injectable sender seam for tests. Production
-/// passes `api::send_message`; tests pass a recorder without touching Telegram.
+/// Legacy test seam retained so old notification tests can keep exercising
+/// link/claim behaviour without the network. Production uses `super::outbox`.
+#[cfg(test)]
 async fn notify_order_with<F, Fut>(
     pool: &Pool<Sqlite>,
     node_keys: &nostr_sdk::prelude::Keys,
@@ -378,6 +367,7 @@ mod tests {
                         Err(api::TelegramError {
                             status: Some(500),
                             description: "temporary".into(),
+                            retry_after: None,
                         })
                     } else {
                         Ok(())

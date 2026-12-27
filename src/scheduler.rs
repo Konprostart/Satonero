@@ -68,6 +68,7 @@ pub async fn start_scheduler(ctx: AppContext) {
     job_flush_messages_queue(ctx.clone()).await;
     job_refresh_active_pubkeys(ctx.clone()).await;
     job_telegram_polls(ctx.clone()).await;
+    job_telegram_outbox(ctx.clone()).await;
 
     info!("Scheduler Started");
 }
@@ -126,6 +127,27 @@ async fn job_telegram_polls(ctx: AppContext) {
             }
             tokio::time::sleep(tokio::time::Duration::from_secs(TICK)).await;
         }
+    });
+}
+
+/// Runs startup reconciliation once, then starts the durable outbox worker.
+/// The worker always polls; `wake()` from the trading path only reduces latency.
+async fn job_telegram_outbox(ctx: AppContext) {
+    match crate::telegram::outbox::reconcile_on_startup(ctx.pool()).await {
+        Ok(stats) => tracing::info!(
+            legacy_claims = stats.legacy_claims,
+            stale = stats.stale,
+            missing_orders = stats.missing_orders,
+            "telegram outbox: startup reconciliation complete"
+        ),
+        Err(e) => tracing::warn!("telegram outbox: startup reconciliation failed: {e}"),
+    }
+
+    let pool = ctx.pool_arc();
+    let keys = ctx.keys().clone();
+    tokio::spawn(async move {
+        crate::telegram::outbox::run_worker(pool, keys, crate::telegram::outbox::POLL_INTERVAL)
+            .await;
     });
 }
 

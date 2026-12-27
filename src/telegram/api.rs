@@ -63,6 +63,14 @@ struct ApiEnvelope<T> {
     result: Option<T>,
     #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
+    parameters: Option<ApiParameters>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiParameters {
+    #[serde(default)]
+    retry_after: Option<u64>,
 }
 
 /// A Telegram API failure. `description` comes from Telegram and never
@@ -71,6 +79,7 @@ struct ApiEnvelope<T> {
 pub struct TelegramError {
     pub status: Option<u16>,
     pub description: String,
+    pub retry_after: Option<u64>,
 }
 
 /// Telegram rejected the bot credentials, or the bot was revoked/blocked.
@@ -126,6 +135,7 @@ async fn call<T: serde::de::DeserializeOwned>(
                 } else {
                     "transport error".to_string()
                 },
+                retry_after: None,
             });
         }
     };
@@ -140,6 +150,7 @@ async fn call<T: serde::de::DeserializeOwned>(
             return Err(TelegramError {
                 status: Some(status),
                 description: "unreadable response".to_string(),
+                retry_after: None,
             })
         }
     };
@@ -149,6 +160,7 @@ async fn call<T: serde::de::DeserializeOwned>(
             return Err(TelegramError {
                 status: Some(status),
                 description: "unreadable response".to_string(),
+                retry_after: None,
             })
         }
     };
@@ -157,6 +169,7 @@ async fn call<T: serde::de::DeserializeOwned>(
         return body.result.ok_or(TelegramError {
             status: Some(status),
             description: "empty result".to_string(),
+            retry_after: None,
         });
     }
     Err(TelegramError {
@@ -164,6 +177,7 @@ async fn call<T: serde::de::DeserializeOwned>(
         description: body
             .description
             .unwrap_or_else(|| "telegram rejected the call".to_string()),
+        retry_after: body.parameters.and_then(|p| p.retry_after),
     })
 }
 
@@ -244,6 +258,7 @@ mod tests {
         let e = TelegramError {
             status: Some(401),
             description: "Unauthorized".into(),
+            retry_after: None,
         };
         let rendered = format!("{e}");
         assert!(rendered.contains("401"));
@@ -256,13 +271,25 @@ mod tests {
             assert!(is_auth_error(&TelegramError {
                 status,
                 description: "Unauthorized".into(),
+                retry_after: None,
             }));
         }
         for status in [None, Some(400), Some(409), Some(429), Some(500)] {
             assert!(!is_auth_error(&TelegramError {
                 status,
                 description: "retryable".into(),
+                retry_after: None,
             }));
         }
+    }
+
+    #[test]
+    fn parses_retry_after_from_telegram_error_envelope() {
+        let body: ApiEnvelope<Value> = serde_json::from_str(
+            r#"{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 30","parameters":{"retry_after":30}}"#,
+        )
+        .unwrap();
+        assert!(!body.ok);
+        assert_eq!(body.parameters.and_then(|p| p.retry_after), Some(30));
     }
 }

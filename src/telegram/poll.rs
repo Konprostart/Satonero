@@ -403,6 +403,7 @@ mod tests {
                         Err(api::TelegramError {
                             status: Some(500),
                             description: "temporary".into(),
+                            retry_after: None,
                         })
                     } else {
                         Ok(true)
@@ -436,6 +437,7 @@ mod tests {
                     Err(api::TelegramError {
                         status: Some(401),
                         description: "Unauthorized".into(),
+                        retry_after: None,
                     })
                 }
             },
@@ -456,6 +458,7 @@ mod tests {
         let error = api::TelegramError {
             status: Some(401),
             description: "Unauthorized".into(),
+            retry_after: None,
         };
         assert!(api::is_auth_error(&error));
         assert!(db::mark_link_error(&pool, "alice", 1).await.unwrap());
@@ -481,6 +484,7 @@ mod tests {
                     Err(api::TelegramError {
                         status: Some(409),
                         description: "Conflict".into(),
+                        retry_after: None,
                     })
                 }
             },
