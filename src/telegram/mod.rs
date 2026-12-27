@@ -12,6 +12,7 @@ pub mod attempt;
 pub mod crypto;
 pub mod db;
 pub mod notify;
+pub mod outbox;
 pub mod pairing;
 pub mod poll;
 
