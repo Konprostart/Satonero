@@ -90,7 +90,7 @@ pub async fn watch_once(ctx: &AppContext) {
             continue;
         }
 
-        let mut order = match Order::by_id(pool, order_id).await {
+        let order = match Order::by_id(pool, order_id).await {
             Ok(Some(order)) => order,
             _ => continue,
         };
