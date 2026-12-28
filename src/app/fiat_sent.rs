@@ -133,6 +133,7 @@ pub async fn fiat_sent_action(
 /// Cashu escrow token. Returns an error if the token is malformed or has no
 /// locktime.
 fn cashu_escrow_locktime(token: &str) -> Result<u64, MostroError> {
+    use cdk::nuts::nut10::SpendingConditions;
     use cdk::nuts::Token;
     use std::str::FromStr;
 
@@ -140,16 +141,13 @@ fn cashu_escrow_locktime(token: &str) -> Result<u64, MostroError> {
         .map_err(|_| MostroCantDo(CantDoReason::InvalidCashuToken))?;
     let mut locktime = None;
     for secret in token.token_secrets() {
-        let secret_text = secret.to_string();
-        if let Some(pos) = secret_text.find("locktime") {
-            let rest = &secret_text[pos..];
-            let digits: String = rest
-                .chars()
-                .skip_while(|c| !c.is_ascii_digit())
-                .take_while(char::is_ascii_digit)
-                .collect();
-            if let Ok(value) = digits.parse::<u64>() {
-                locktime = Some(value);
+        if let Ok(SpendingConditions::P2PKConditions {
+            conditions: Some(c),
+            ..
+        }) = SpendingConditions::try_from(secret)
+        {
+            if let Some(lt) = c.locktime {
+                locktime = Some(lt);
             }
         }
     }
