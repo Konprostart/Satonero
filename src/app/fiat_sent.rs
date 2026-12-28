@@ -409,7 +409,12 @@ mod tests {
         let result = fiat_sent_action(&ctx, msg, &event, &my_keys).await;
 
         // Assert
-        assert!(matches!(result, Err(MostroCantDo(CantDoReason::InvalidCashuToken))));
+        assert!(matches!(
+            result,
+            Err(MostroCantDo(CantDoReason::InvalidCashuToken))
+        ));
+    }
+
     #[tokio::test]
     async fn fiat_sent_action_cashu_active_to_fiat_sent() {
         // Arrange: a Cashu sell order with a valid future locktime.
