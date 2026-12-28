@@ -3,6 +3,7 @@ use crate::util::{enqueue_order_msg, get_order, update_order_event};
 use mostro_core::db::Crud;
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::*;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 // Handle fiat sent action
 pub async fn fiat_sent_action(
@@ -24,6 +25,31 @@ pub async fn fiat_sent_action(
     // if someone else tries to send fiat, we return an error
     if order.get_buyer_pubkey().ok() != Some(event.sender) {
         return Err(MostroCantDo(CantDoReason::InvalidPubkey));
+    }
+
+    // Cashu Track B (step 1): a Cashu order carries a seller-recovery
+    // locktime in its escrow token. FiatSent is only valid while enough
+    // locktime remains for the buyer to redeem before the seller can reclaim
+    // the funds (Track A §4B). Reject premature or expired locks without
+    // touching the Lightning path.
+    if order.cashu_mint_url.is_some() {
+        let token = order
+            .cashu_escrow_token
+            .clone()
+            .ok_or(MostroCantDo(CantDoReason::InvalidCashuToken))?;
+        let locktime = cashu_escrow_locktime(&token)?;
+        const SETTLEMENT_MARGIN_SECS: u64 = 3 * 24 * 60 * 60; // upstream default escrow_settlement_margin_days
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| {
+                MostroInternalErr(ServiceError::UnexpectedError(
+                    "system time before unix epoch".to_string(),
+                ))
+            })?
+            .as_secs();
+        if locktime < now.saturating_add(SETTLEMENT_MARGIN_SECS) {
+            return Err(MostroCantDo(CantDoReason::InvalidCashuToken));
+        }
     }
 
     // Get next trade key
@@ -101,6 +127,33 @@ pub async fn fiat_sent_action(
         .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
 
     Ok(())
+}
+
+/// Extract the seller-recovery locktime (seconds since UNIX epoch) from a
+/// Cashu escrow token. Returns an error if the token is malformed or has no
+/// locktime.
+pub fn cashu_escrow_locktime(token: &str) -> Result<u64, MostroError> {
+    use cdk::nuts::Token;
+    use std::str::FromStr;
+
+    let token =
+        Token::from_str(token).map_err(|_| MostroCantDo(CantDoReason::InvalidCashuToken))?;
+    let mut locktime = None;
+    for secret in token.token_secrets() {
+        let secret_text = secret.to_string();
+        if let Some(pos) = secret_text.find("locktime") {
+            let rest = &secret_text[pos..];
+            let digits: String = rest
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if let Ok(value) = digits.parse::<u64>() {
+                locktime = Some(value);
+            }
+        }
+    }
+    locktime.ok_or(MostroCantDo(CantDoReason::InvalidCashuToken))
 }
 
 #[cfg(test)]
@@ -319,5 +372,124 @@ mod tests {
         assert_eq!(db_order.status, Status::FiatSent.to_string());
         assert_eq!(db_order.next_trade_pubkey, Some(next_trade.to_string()));
         assert_eq!(db_order.next_trade_index, Some(7));
+    }
+
+    #[tokio::test]
+    async fn fiat_sent_action_rejects_cashu_order_with_missing_token() {
+        // Arrange: a Cashu order (mint url set) with no stored escrow token.
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let mut order = active_sell_order(seller, buyer);
+        order.cashu_mint_url = Some("https://mint.example.com".to_string());
+        order.cashu_escrow_token = None;
+        let order = order.create(&pool).await.unwrap();
+        let event = create_unwrapped_message_with_pubkey(buyer);
+        let msg = fiat_sent_message(order.id, Some(Payload::NextTrade("next".to_string(), 1)));
+        let my_keys = Keys::generate();
+
+        // Act
+        let result = fiat_sent_action(&ctx, msg, &event, &my_keys).await;
+
+        // Assert
+        assert!(matches!(
+            result,
+            Err(MostroCantDo(CantDoReason::InvalidCashuToken))
+        ));
+    }
+
+    #[tokio::test]
+    async fn fiat_sent_action_rejects_cashu_order_with_invalid_token() {
+        // Arrange: a Cashu order whose stored token cannot be parsed.
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let mut order = active_sell_order(seller, buyer);
+        order.cashu_mint_url = Some("https://mint.example.com".to_string());
+        order.cashu_escrow_token = Some("not-a-valid-cashu-token".to_string());
+        let order = order.create(&pool).await.unwrap();
+        let event = create_unwrapped_message_with_pubkey(buyer);
+        let msg = fiat_sent_message(order.id, Some(Payload::NextTrade("next".to_string(), 1)));
+        let my_keys = Keys::generate();
+
+        // Act
+        let result = fiat_sent_action(&ctx, msg, &event, &my_keys).await;
+
+        // Assert
+        assert!(matches!(
+            result,
+            Err(MostroCantDo(CantDoReason::InvalidCashuToken))
+        ));
+    }
+
+    #[tokio::test]
+    async fn fiat_sent_action_cashu_active_to_fiat_sent() {
+        // Arrange: a Cashu sell order with a valid future locktime.
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let mut order = active_sell_order(seller, buyer);
+        order.cashu_mint_url = Some("https://mint.example.com".to_string());
+        order.cashu_escrow_token = Some(future_cashu_token(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 10 * 24 * 60 * 60,
+        ));
+        let order = order.create(&pool).await.unwrap();
+        let event = create_unwrapped_message_with_pubkey(buyer);
+        let msg = fiat_sent_message(order.id, Some(Payload::NextTrade("next".to_string(), 1)));
+        let my_keys = Keys::generate();
+
+        // Act
+        let result = fiat_sent_action(&ctx, msg, &event, &my_keys).await;
+
+        // Assert
+        assert!(result.is_ok());
+        let db_order = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(db_order.status, Status::FiatSent.to_string());
+        let queued = queued_actions_for(order.id).await;
+        assert!(queued.contains(&Action::FiatSentOk));
+    }
+
+    fn future_cashu_token(locktime: u64) -> String {
+        use cdk::amount::Amount;
+        use cdk::mint_url::MintUrl;
+        use cdk::nuts::nut00::Proof;
+        use cdk::nuts::CurrencyUnit;
+        use cdk::nuts::Id;
+        use cdk::nuts::Token;
+        use cdk::secret::Secret;
+        use std::str::FromStr;
+
+        let raw_secret = format!(
+            r#"["P2PK",{{"nonce":"859d4935c4907062a6297cf4e663e2835d90d97ecdd510745d32f6816323a41f","data":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","tags":[["pubkeys","e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"],["locktime","{}"],["refund","e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"],["n_sigs","2"],["sigflag","SIG_INPUTS"]]}}]"#,
+            locktime
+        );
+
+        let proof = Proof {
+            keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
+            amount: Amount::from(100u64),
+            secret: Secret::new(raw_secret),
+            c: cdk::nuts::nut01::PublicKey::from_str(
+                "02698c4e2b5f9534cd0687d87513c759790cf829aa5739184a3e3735471fbda904",
+            )
+            .unwrap(),
+            witness: None,
+            dleq: None,
+            p2pk_e: None,
+        };
+
+        Token::new(
+            MintUrl::from_str("https://mint.example.com").unwrap(),
+            vec![proof],
+            None,
+            CurrencyUnit::Sat,
+        )
+        .to_string()
     }
 }

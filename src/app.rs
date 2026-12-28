@@ -8,7 +8,7 @@ pub mod health; // LND sync tracking, fail-closed maintenance, health checks
 pub mod maintenance; // maintenance (drain) mode flag + drain counters
 
 // Submodules for different trading actions
-pub mod add_cashu_escrow; // Cashu escrow lock handler (Track A / CF-5 stub)
+pub mod cashu_success_watch; // Cashu redeem watcher (Track B, step 3)
 pub mod add_invoice; // Handles invoice creation
 pub mod admin_add_solver; // Admin functionality to add dispute solvers
 pub mod admin_cancel; // Admin order cancellation

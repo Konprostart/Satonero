@@ -59,8 +59,10 @@ pub async fn start_scheduler(ctx: AppContext) {
         job_expire_unpaid_maker_bonds(ctx.clone()).await;
     }
 
-    // Mode-agnostic jobs.
-    job_orderbook_reconciler(ctx.clone()).await;
+    // Cashu mode: watch for buyer redeems and finalize orders.
+    if Settings::is_cashu_enabled() {
+        job_cashu_redeem_watch(ctx.clone()).await;
+    }
     job_info_event_send(ctx.clone()).await;
     job_health_event_send(ctx.clone()).await;
     job_relay_list(ctx.clone()).await;
@@ -70,6 +72,16 @@ pub async fn start_scheduler(ctx: AppContext) {
     job_telegram_polls(ctx.clone()).await;
 
     info!("Scheduler Started");
+}
+
+async fn job_cashu_redeem_watch(ctx: AppContext) {
+    const TICK: u64 = 30;
+    tokio::spawn(async move {
+        loop {
+            crate::app::cashu_success_watch::watch_once(&ctx).await;
+            tokio::time::sleep(tokio::time::Duration::from_secs(TICK)).await;
+        }
+    });
 }
 
 /// Periodically rebuild the protocol-v2 anti-spam gate's active-trade-pubkey
