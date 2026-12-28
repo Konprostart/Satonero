@@ -110,13 +110,14 @@ pub async fn watch_once(ctx: &AppContext) {
             Ok(updated) => updated,
             Err(_) => continue,
         };
-        let result = sqlx::query("UPDATE orders SET status = ?, event_id = ? WHERE id = ? AND status = ?")
-            .bind(&order_updated.status)
-            .bind(&order_updated.event_id)
-            .bind(order_updated.id)
-            .bind(Status::SettledHoldInvoice.to_string())
-            .execute(pool)
-            .await;
+        let result =
+            sqlx::query("UPDATE orders SET status = ?, event_id = ? WHERE id = ? AND status = ?")
+                .bind(&order_updated.status)
+                .bind(&order_updated.event_id)
+                .bind(order_updated.id)
+                .bind(Status::SettledHoldInvoice.to_string())
+                .execute(pool)
+                .await;
 
         if let Ok(result) = result {
             if result.rows_affected() > 0 {
