@@ -41,7 +41,7 @@ pub async fn fiat_sent_action(
         const SETTLEMENT_MARGIN_SECS: u64 = 3 * 24 * 60 * 60; // upstream default escrow_settlement_margin_days
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_err(|_| MostroInternalErr(ServiceError::InternalError))?
+            .map_err(|_| MostroInternalErr(ServiceError::UnexpectedError))?
             .as_secs();
         if locktime < now.saturating_add(SETTLEMENT_MARGIN_SECS) {
             return Err(MostroCantDo(CantDoReason::InvalidCashuToken));
@@ -130,10 +130,9 @@ pub async fn fiat_sent_action(
 /// locktime.
 fn cashu_escrow_locktime(token: &str) -> Result<u64, MostroError> {
     use cdk::nuts::nut10::SpendingConditions;
-    use cdk::Token;
+    use cdk::nuts::Token;
 
-    let token = Token::from_str(token)
-        .map_err(|_| MostroCantDo(CantDoReason::InvalidCashuToken))?;
+    let token = Token::from_str(token).map_err(|_| MostroCantDo(CantDoReason::InvalidCashuToken))?;
     let mut locktime = None;
     for secret in token.token_secrets() {
         if let Ok(SpendingConditions::P2PKConditions {
@@ -386,7 +385,10 @@ mod tests {
         let result = fiat_sent_action(&ctx, msg, &event, &my_keys).await;
 
         // Assert
-        assert!(matches!(result, Err(MostroCantDo(CantDoReason::InvalidCashuToken))));
+        assert!(matches!(
+            result,
+            Err(MostroCantDo(CantDoReason::InvalidCashuToken))
+        ));
     }
 
     #[tokio::test]
@@ -408,9 +410,10 @@ mod tests {
         let result = fiat_sent_action(&ctx, msg, &event, &my_keys).await;
 
         // Assert
-        assert!(matches!(result, Err(MostroCantDo(CantDoReason::InvalidCashuToken))));
-    }
-
+        assert!(matches!(
+            result,
+            Err(MostroCantDo(CantDoReason::InvalidCashuToken))
+        ));
     #[tokio::test]
     async fn fiat_sent_action_cashu_active_to_fiat_sent() {
         // Arrange: a Cashu sell order with a valid future locktime.
@@ -450,7 +453,7 @@ mod tests {
         use cdk::nuts::CurrencyUnit;
         use cdk::nuts::Id;
         use cdk::secret::Secret;
-        use cdk::Token;
+        use cdk::nuts::Token;
         use std::str::FromStr;
 
         let raw_secret = format!(
