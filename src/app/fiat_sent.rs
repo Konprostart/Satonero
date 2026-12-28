@@ -137,8 +137,8 @@ fn cashu_escrow_locktime(token: &str) -> Result<u64, MostroError> {
     use cdk::nuts::Token;
     use std::str::FromStr;
 
-    let token = Token::from_str(token)
-        .map_err(|_| MostroCantDo(CantDoReason::InvalidCashuToken))?;
+    let token =
+        Token::from_str(token).map_err(|_| MostroCantDo(CantDoReason::InvalidCashuToken))?;
     let mut locktime = None;
     for secret in token.token_secrets() {
         if let Ok(SpendingConditions::P2PKConditions {
