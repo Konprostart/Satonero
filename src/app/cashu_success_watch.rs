@@ -1,10 +1,9 @@
 use crate::app::context::AppContext;
 use crate::app::fiat_sent::cashu_escrow_locktime;
 use crate::cashu::CashuClient;
-use crate::util::{enqueue_order_msg, get_order, update_order_event};
+use crate::util::{enqueue_order_msg, update_order_event};
 use mostro_core::db::Crud;
 use mostro_core::prelude::*;
-use nostr_sdk::prelude::*;
 use sqlx::Row;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
