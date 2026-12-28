@@ -143,5 +143,3 @@ mod tests {
         watch_once(&ctx).await;
     }
 }
-PY
-echo "created"
