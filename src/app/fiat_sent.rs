@@ -463,7 +463,7 @@ mod tests {
         use cdk::nuts::Token;
         use std::str::FromStr;
 
-        let nut_secret = cdk::nuts::nut10::Secret::P2PKConditions {
+        let nut_secret = cdk::nuts::nut10::Nut10Secret::P2PKConditions {
             data: cdk::nuts::nut01::PublicKey::from_str(
                 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             )
