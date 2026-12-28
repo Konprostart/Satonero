@@ -133,21 +133,23 @@ pub async fn fiat_sent_action(
 /// Cashu escrow token. Returns an error if the token is malformed or has no
 /// locktime.
 fn cashu_escrow_locktime(token: &str) -> Result<u64, MostroError> {
-    use cdk::nuts::nut10::SpendingConditions;
     use cdk::nuts::Token;
     use std::str::FromStr;
 
-    let token =
-        Token::from_str(token).map_err(|_| MostroCantDo(CantDoReason::InvalidCashuToken))?;
+    let token = Token::from_str(token)
+        .map_err(|_| MostroCantDo(CantDoReason::InvalidCashuToken))?;
     let mut locktime = None;
     for secret in token.token_secrets() {
-        if let Ok(SpendingConditions::P2PKConditions {
-            conditions: Some(c),
-            ..
-        }) = SpendingConditions::try_from(secret)
-        {
-            if let Some(lt) = c.locktime {
-                locktime = Some(lt);
+        let secret_text = secret.to_string();
+        if let Some(pos) = secret_text.find("locktime") {
+            let rest = &secret_text[pos..];
+            let digits: String = rest
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if let Ok(value) = digits.parse::<u64>() {
+                locktime = Some(value);
             }
         }
     }
@@ -461,34 +463,18 @@ mod tests {
         use cdk::nuts::CurrencyUnit;
         use cdk::nuts::Id;
         use cdk::nuts::Token;
+        use cdk::secret::Secret;
         use std::str::FromStr;
 
-        let nut_secret = cdk::nuts::nut10::Nut10Secret::P2PKConditions {
-            data: cdk::nuts::nut01::PublicKey::from_str(
-                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-            )
-            .unwrap(),
-            conditions: Some(cdk::nuts::nut10::Conditions {
-                locktime: Some(locktime),
-                pubkeys: Some(vec![cdk::nuts::nut01::PublicKey::from_str(
-                    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-                )
-                .unwrap()]),
-                refund_keys: Some(vec![cdk::nuts::nut01::PublicKey::from_str(
-                    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-                )
-                .unwrap()]),
-                num_sigs: Some(2),
-                sig_flag: cdk::nuts::SigFlag::SigInputs,
-                num_sigs_refund: Some(1),
-            }),
-        };
-        let secret: cdk::secret::Secret = nut_secret.try_into().unwrap();
+        let raw_secret = format!(
+            r#"["P2PK",{{"nonce":"859d4935c4907062a6297cf4e663e2835d90d97ecdd510745d32f6816323a41f","data":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","tags":[["pubkeys","e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"],["locktime","{}"],["refund","e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"],["n_sigs","2"],["sigflag","SIG_INPUTS"]]}}]"#,
+            locktime
+        );
 
         let proof = Proof {
             keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
             amount: Amount::from(100u64),
-            secret,
+            secret: Secret::new(raw_secret),
             c: cdk::nuts::nut01::PublicKey::from_str(
                 "02698c4e2b5f9534cd0687d87513c759790cf829aa5739184a3e3735471fbda904",
             )
