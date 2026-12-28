@@ -461,22 +461,28 @@ pub async fn release_action(
             .await
             .map_err(|e| MostroInternalErr(ServiceError::NostrError(e.to_string())))?;
 
-        let result = sqlx::query(
-            "UPDATE orders SET status = ?, event_id = ? WHERE id = ? AND status = ?",
-        )
-        .bind(&order.status)
-        .bind(&order.event_id)
-        .bind(order.id)
-        .bind(Status::FiatSent.to_string())
-        .execute(pool)
-        .await
-        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+        let result = sqlx::query("UPDATE orders SET status = ?, event_id = ? WHERE id = ? AND status = ?")
+            .bind(&order.status)
+            .bind(&order.event_id)
+            .bind(order.id)
+            .bind(Status::FiatSent.to_string())
+            .execute(pool)
+            .await
+            .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
 
         if result.rows_affected() == 0 {
             return Ok(());
         }
 
-        enqueue_order_msg(None, Some(order.id), Action::Released, None, buyer_pubkey, None).await;
+        enqueue_order_msg(
+            None,
+            Some(order.id),
+            Action::Released,
+            None,
+            buyer_pubkey,
+            None,
+        )
+        .await;
         return Ok(());
     }
 
