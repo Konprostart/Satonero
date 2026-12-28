@@ -461,18 +461,34 @@ mod tests {
         use cdk::nuts::CurrencyUnit;
         use cdk::nuts::Id;
         use cdk::nuts::Token;
-        use cdk::secret::Secret;
         use std::str::FromStr;
 
-        let raw_secret = format!(
-            r#"["P2PK",{{"nonce":"859d4935c4907062a6297cf4e663e2835d90d97ecdd510745d32f6816323a41f","data":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","tags":[["pubkeys","e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"],["locktime","{}"],["refund","e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"],["n_sigs","2"],["sigflag","SIG_INPUTS"]]}}]"#,
-            locktime
-        );
+        let nut_secret = cdk::nuts::nut10::Secret::P2PKConditions {
+            data: cdk::nuts::nut01::PublicKey::from_str(
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            )
+            .unwrap(),
+            conditions: Some(cdk::nuts::nut10::Conditions {
+                locktime: Some(locktime),
+                pubkeys: Some(vec![cdk::nuts::nut01::PublicKey::from_str(
+                    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                )
+                .unwrap()]),
+                refund_keys: Some(vec![cdk::nuts::nut01::PublicKey::from_str(
+                    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                )
+                .unwrap()]),
+                num_sigs: Some(2),
+                sig_flag: cdk::nuts::SigFlag::SigInputs,
+                num_sigs_refund: Some(1),
+            }),
+        };
+        let secret: cdk::secret::Secret = nut_secret.try_into().unwrap();
 
         let proof = Proof {
             keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
             amount: Amount::from(100u64),
-            secret: Secret::new(raw_secret),
+            secret,
             c: cdk::nuts::nut01::PublicKey::from_str(
                 "02698c4e2b5f9534cd0687d87513c759790cf829aa5739184a3e3735471fbda904",
             )
