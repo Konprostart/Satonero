@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use crate::app::bond;
 use crate::app::cancel::{
     cancel_escrow_idempotent, decide_escrow_cancel, CancelLightning, EscrowCancelDecision,

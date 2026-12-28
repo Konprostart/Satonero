@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use crate::app::dev_fee::dev_fee_lightning_address;
 use crate::config::constants::{
     DEV_FEE_AUDIT_EVENT_KIND, DEV_FEE_AUDIT_EXPIRATION_DAYS, DM_EVENT_KIND,
