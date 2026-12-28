@@ -330,7 +330,7 @@ mod tests {
         let result = fiat_sent_action(&ctx, msg, &event, &my_keys).await;
 
         // Assert: status persisted, both peers got FiatSentOk, no next trade.
-        assert!(result.is_ok());
+        assert!(result.is_ok(), "{:?}", result.err());
         let db_order = Order::by_id(&pool, order.id).await.unwrap().unwrap();
         assert_eq!(db_order.status, Status::FiatSent.to_string());
         assert_eq!(db_order.next_trade_pubkey, None);
