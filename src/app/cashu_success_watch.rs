@@ -86,7 +86,11 @@ pub async fn watch_once(ctx: &AppContext) {
         if states.states.len() != parsed_token.token_secrets().len() {
             continue;
         }
-        if !states.states.iter().all(|state| state.state == cdk::nuts::State::Spent) {
+        if !states
+            .states
+            .iter()
+            .all(|state| state.state == cdk::nuts::State::Spent)
+        {
             continue;
         }
 
@@ -106,19 +110,25 @@ pub async fn watch_once(ctx: &AppContext) {
             Ok(updated) => updated,
             Err(_) => continue,
         };
-        let result = sqlx::query(
-            "UPDATE orders SET status = ?, event_id = ? WHERE id = ? AND status = ?",
-        )
-        .bind(&order_updated.status)
-        .bind(&order_updated.event_id)
-        .bind(order_updated.id)
-        .bind(Status::SettledHoldInvoice.to_string())
-        .execute(pool)
-        .await;
+        let result = sqlx::query("UPDATE orders SET status = ?, event_id = ? WHERE id = ? AND status = ?")
+            .bind(&order_updated.status)
+            .bind(&order_updated.event_id)
+            .bind(order_updated.id)
+            .bind(Status::SettledHoldInvoice.to_string())
+            .execute(pool)
+            .await;
 
         if let Ok(result) = result {
             if result.rows_affected() > 0 {
-                enqueue_order_msg(None, Some(order.id), Action::PurchaseCompleted, None, buyer_pubkey, None).await;
+                enqueue_order_msg(
+                    None,
+                    Some(order.id),
+                    Action::PurchaseCompleted,
+                    None,
+                    buyer_pubkey,
+                    None,
+                )
+                .await;
             }
         }
     }
