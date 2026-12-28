@@ -62,15 +62,14 @@ pub async fn watch_once(ctx: &AppContext) {
             continue;
         }
 
-        let parsed_token = match cdk::Token::from_str(&token) {
+        let parsed_token = match cdk::nuts::Token::from_str(&token) {
             Ok(token) => token,
             Err(_) => continue,
         };
         let ys: Vec<cdk::nuts::PublicKey> = parsed_token
             .token_secrets()
             .iter()
-            .map(|secret| cdk::dhke::hash_to_curve(secret.as_bytes()))
-            .filter_map(Result::ok)
+            .filter_map(|secret| cdk::dhke::hash_to_curve(secret.as_bytes()).ok())
             .collect();
         if ys.len() != parsed_token.token_secrets().len() || ys.is_empty() {
             continue;
