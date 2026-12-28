@@ -6,6 +6,7 @@ use mostro_core::db::Crud;
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::*;
 use sqlx::Row;
+use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// One pass of the Cashu redeem watcher.
