@@ -41,7 +41,7 @@ pub async fn fiat_sent_action(
         const SETTLEMENT_MARGIN_SECS: u64 = 3 * 24 * 60 * 60; // upstream default escrow_settlement_margin_days
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_err(|_| MostroInternalErr(ServiceError::InternalError))?
+            .map_err(|_| MostroInternalErr(ServiceError::UnexpectedError("system time before unix epoch".to_string())))?
             .as_secs();
         if locktime < now.saturating_add(SETTLEMENT_MARGIN_SECS) {
             return Err(MostroCantDo(CantDoReason::InvalidCashuToken));
