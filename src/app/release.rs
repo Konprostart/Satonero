@@ -448,6 +448,38 @@ pub async fn release_action(
         return Err(MostroCantDo(CantDoReason::InvalidPeer));
     }
 
+    // Cashu Track B (step 2): seller releases a Cashu escrow. No Lightning
+    // settle, invoice or LND state is touched; the buyer redeems the token
+    // directly and the daemon only advances the status. Seller-recovery and
+    // anti-reuse (Track A) stay untouched.
+    if order.cashu_mint_url.is_some() {
+        if order.check_status(Status::FiatSent).is_err() {
+            return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
+        }
+
+        order = update_order_event(my_keys, Status::SettledHoldInvoice, &order)
+            .await
+            .map_err(|e| MostroInternalErr(ServiceError::NostrError(e.to_string())))?;
+
+        let result = sqlx::query(
+            "UPDATE orders SET status = ?, event_id = ? WHERE id = ? AND status = ?",
+        )
+        .bind(&order.status)
+        .bind(&order.event_id)
+        .bind(order.id)
+        .bind(Status::FiatSent.to_string())
+        .execute(pool)
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+
+        if result.rows_affected() == 0 {
+            return Ok(());
+        }
+
+        enqueue_order_msg(None, Some(order.id), Action::Released, None, buyer_pubkey, None).await;
+        return Ok(());
+    }
+
     // Check if order is in status fiat sent or dispute
     if order.check_status(Status::FiatSent).is_err() && order.check_status(Status::Dispute).is_err()
     {
@@ -5434,5 +5466,80 @@ mod tests {
         );
         let db_order = Order::by_id(&pool, order.id).await.unwrap().unwrap();
         assert!(db_order.failed_payment, "malformed marker re-arms retry");
+    }
+
+    #[tokio::test]
+    async fn release_action_cashu_fiat_sent_to_settled_hold_invoice() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let mut order = fiat_sent_sell_order(seller, buyer);
+        order.cashu_mint_url = Some("https://mint.example.com".to_string());
+        order.cashu_escrow_token = Some("cashu-token".to_string());
+        let order = order.create(&pool).await.unwrap();
+        let event = create_unwrapped_message_with_pubkey(seller);
+        let msg = release_message(order.id, None);
+        let my_keys = Keys::generate();
+        let mut escrow = StubEscrow;
+
+        let result = release_action(&ctx, msg, &event, &my_keys, &mut escrow).await;
+
+        assert!(result.is_ok());
+        let db_order = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(db_order.status, Status::SettledHoldInvoice.to_string());
+        let queued = queued_actions_for(order.id).await;
+        assert!(queued.contains(&Action::Released));
+    }
+
+    #[tokio::test]
+    async fn release_action_cashu_rejects_non_seller_sender() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let mut order = fiat_sent_sell_order(seller, buyer);
+        order.cashu_mint_url = Some("https://mint.example.com".to_string());
+        order.cashu_escrow_token = Some("cashu-token".to_string());
+        let order = order.create(&pool).await.unwrap();
+        let intruder = Keys::generate().public_key();
+        let event = create_unwrapped_message_with_pubkey(intruder);
+        let msg = release_message(order.id, None);
+        let my_keys = Keys::generate();
+        let mut escrow = StubEscrow;
+
+        let result = release_action(&ctx, msg, &event, &my_keys, &mut escrow).await;
+
+        assert!(matches!(
+            result,
+            Err(MostroCantDo(CantDoReason::InvalidPeer))
+        ));
+    }
+
+    #[tokio::test]
+    async fn release_action_cashu_rejects_wrong_status() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let mut order = fiat_sent_sell_order(seller, buyer);
+        order.status = Status::Active.to_string();
+        order.cashu_mint_url = Some("https://mint.example.com".to_string());
+        order.cashu_escrow_token = Some("cashu-token".to_string());
+        let order = order.create(&pool).await.unwrap();
+        let event = create_unwrapped_message_with_pubkey(seller);
+        let msg = release_message(order.id, None);
+        let my_keys = Keys::generate();
+        let mut escrow = StubEscrow;
+
+        let result = release_action(&ctx, msg, &event, &my_keys, &mut escrow).await;
+
+        assert!(matches!(
+            result,
+            Err(MostroCantDo(CantDoReason::NotAllowedByStatus))
+        ));
     }
 }
