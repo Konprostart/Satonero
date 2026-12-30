@@ -96,6 +96,9 @@ cdk = { version = "0.17.2", default-features = false, features = ["wallet"] }
 secp256k1 = { version = "0.30", features = ["serde"] }
 secrecy = { version = "0.10", features = ["serde"] }
 zeroize = "1.8"
+# Already a dev-dependency (tests for lnurl/release use it). Promoted to a
+# regular dependency for the isolated Marketplace promotions HTTP endpoints.
+axum = "0.8.4"
 
 [dev-dependencies]
 tokio = { version = "1.47.1", features = ["full", "test-util", "macros"] }

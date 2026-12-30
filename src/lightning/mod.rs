@@ -14,8 +14,8 @@ use fedimint_tonic_lnd::invoicesrpc::{
     SettleInvoiceMsg, SettleInvoiceResp,
 };
 use fedimint_tonic_lnd::lnrpc::{
-    invoice::InvoiceState, payment, Channel, GetInfoRequest, GetInfoResponse, InvoiceHtlcState,
-    ListChannelsRequest, Payment, PaymentHash,
+    invoice::InvoiceState, payment, AddInvoiceResponse, Channel, GetInfoRequest, GetInfoResponse,
+    Invoice, InvoiceHtlcState, ListChannelsRequest, Payment, PaymentHash,
 };
 use fedimint_tonic_lnd::routerrpc::{SendPaymentRequest, TrackPaymentRequest};
 use fedimint_tonic_lnd::Client;
@@ -760,6 +760,50 @@ impl LndConnector {
             .map_err(|e| MostroInternalErr(ServiceError::LnNodeError(e.to_string())))
     }
 
+    /// Create a standard (non-hold) Lightning invoice on the node.
+    ///
+    /// Used by Marketplace listing promotions: the payer pays it from their own
+    /// wallet (or via NWC) and the payment settles immediately to the node — no
+    /// HTLC is held, so this is unrelated to the trade escrow hold invoices.
+    /// Returns the bolt11 invoice and the payment hash (hex).
+    pub async fn create_invoice(
+        &mut self,
+        description: &str,
+        amount_sats: i64,
+        expiry_secs: Option<i64>,
+    ) -> Result<(AddInvoiceResponse, String), MostroError> {
+        if amount_sats <= 0 {
+            return Err(MostroInternalErr(ServiceError::LnNodeError(
+                "invoice amount must be positive".to_string(),
+            )));
+        }
+        let inv = Invoice {
+            memo: description.to_string(),
+            value: amount_sats,
+            expiry: expiry_secs.unwrap_or(3600),
+            private: true, // don't publish a hop hint for an operator invoice
+            ..Default::default()
+        };
+        let resp = self
+            .client
+            .lightning()
+            .add_invoice(inv)
+            .await
+            .map_err(|e| MostroInternalErr(ServiceError::LnNodeError(e.to_string())))?
+            .into_inner();
+        let hash = bytes_to_string(&resp.r_hash);
+        Ok((resp, hash))
+    }
+
+    /// Current state of any Lightning invoice (hold or non-hold) by payment
+    /// hash (hex). Returns None when the node has no record of it.
+    pub async fn lookup_any_invoice_state(
+        &mut self,
+        hash: &str,
+    ) -> Result<Option<InvoiceState>, MostroError> {
+        self.lookup_invoice_state(hash).await
+    }
+
     pub async fn send_payment(
         &mut self,
         payment_request: &str,
@@ -1418,6 +1462,7 @@ mod tests {
             payer_history: None,
             health: Default::default(),
             reputation_export: None,
+            marketplace_promotions: None,
         });
     }
 

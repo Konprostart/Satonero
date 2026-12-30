@@ -3,8 +3,8 @@ use crate::config::payer_history::PayerHistorySettings;
 use crate::config::secret::take_nsec_for_init;
 use crate::config::types::{
     AntiAbuseBondSettings, CashuSettings, DatabaseSettings, EscrowMode, ExpirationSettings,
-    HealthSettings, LightningSettings, MostroSettings, NostrSettings, ReputationExportSettings,
-    ReputationImportSettings, RpcSettings,
+    HealthSettings, LightningSettings, MarketplacePromotionsSettings, MostroSettings,
+    NostrSettings, ReputationExportSettings, ReputationImportSettings, RpcSettings,
 };
 use crate::price::PriceSettings;
 use mostro_core::error::MostroError::{self, *};
@@ -58,6 +58,11 @@ pub struct Settings {
     /// section ≡ disabled.
     #[serde(default)]
     pub reputation_export: Option<ReputationExportSettings>,
+    /// Marketplace paid listing promotions (featured slider). Absent section ≡
+    /// disabled: no HTTP listener and no scheduler job run until the operator
+    /// opts in. Isolated from the trading/escrow configuration.
+    #[serde(default)]
+    pub marketplace_promotions: Option<MarketplacePromotionsSettings>,
 }
 
 /// Initialize the global `MOSTRO_CONFIG` and `NOSTR_KEYS` structs.
@@ -150,6 +155,14 @@ impl Settings {
     /// This function retrieves the Nostr configuration from the global MOSTRO_CONFIG struct.
     pub fn get_nostr() -> &'static NostrSettings {
         &MOSTRO_CONFIG.get().expect("No Nostr settings found").nostr
+    }
+
+    /// Marketplace paid listing promotions (featured slider). Returns None
+    /// when the optional `[marketplace_promotions]` section is absent.
+    pub fn get_marketplace_promotions() -> Option<&'static MarketplacePromotionsSettings> {
+        MOSTRO_CONFIG
+            .get()
+            .and_then(|c| c.marketplace_promotions.as_ref())
     }
 
     /// This function retrieves the RPC configuration from the global MOSTRO_CONFIG struct.

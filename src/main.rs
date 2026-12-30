@@ -17,6 +17,7 @@ pub mod scheduler;
 pub mod spam_gate;
 pub mod telegram;
 pub mod util;
+pub mod marketplace_promotions;
 
 /// Convenience alias mirroring the one `nostr` (pre-0.45) used to re-export
 /// via `nostr_sdk::prelude::*`; nostr 0.45 dropped it, so it's recreated here
@@ -40,6 +41,7 @@ use nostr_sdk::prelude::*;
 use scheduler::start_scheduler;
 use std::env;
 use std::process::exit;
+use std::str::FromStr;
 use std::sync::Arc;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 use util::{get_nostr_client, invoice_subscribe};
@@ -498,8 +500,61 @@ async fn main() -> Result<()> {
     // Start scheduler for tasks
     start_scheduler(ctx.clone()).await;
 
+    // Marketplace paid listing promotions: isolated opt-in subsystem. When
+    // `[marketplace_promotions].enabled = true` the HTTP endpoints and the
+    // reconcile/publish job start; otherwise nothing changes for the node.
+    start_marketplace_promotions(&ctx, &client, &mostro_keys).await;
+
     // Run the Mostro and be happy!!
     run(ctx, &mut ln_client).await
+}
+
+/// Starts the isolated Marketplace promotion backend (HTTP endpoints + job)
+/// only when the operator enabled `[marketplace_promotions]` in the config.
+async fn start_marketplace_promotions(ctx: &AppContext, client: &Client, keys: &Keys) {
+    let Some(cfg) = Settings::get_marketplace_promotions() else {
+        return;
+    };
+    if !cfg.enabled {
+        return;
+    }
+    let ln = match LndConnector::new().await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!("marketplace promotions: LND unavailable, HTTP API not started: {e:?}");
+            return;
+        }
+    };
+    let state = marketplace_promotions::PromotionHttpState {
+        pool: ctx.pool_arc(),
+        lnd: Arc::new(tokio::sync::Mutex::new(ln)),
+        keys: keys.clone(),
+        client: client.clone(),
+    };
+    let app = marketplace_promotions::router(state);
+    let bind = format!("{}:{}", cfg.listen_address, cfg.port);
+    match std::net::SocketAddr::from_str(&bind) {
+        Ok(addr) => {
+            tokio::spawn(async move {
+                match tokio::net::TcpListener::bind(addr).await {
+                    Ok(listener) => {
+                        tracing::info!("marketplace promotions HTTP listening on {addr}");
+                        if let Err(e) = axum::serve(listener, app).await {
+                            tracing::error!("marketplace promotions HTTP error: {e}");
+                        }
+                    }
+                    Err(e) => tracing::error!("marketplace promotions HTTP bind {addr} failed: {e}"),
+                }
+            });
+        }
+        Err(e) => tracing::error!("marketplace promotions: bad listen address {bind}: {e}"),
+    }
+    marketplace_promotions::spawn_job(
+        ctx.pool_arc(),
+        client.clone(),
+        keys.clone(),
+        cfg.reconcile_interval_seconds,
+    );
 }
 
 /// Install the protocol-v2 anti-spam gate and warm its active-trade-pubkey

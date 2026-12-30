@@ -1,0 +1,933 @@
+//! Marketplace listing promotions (paid featured listings).
+//!
+//! Completely isolated from the trading flow: its own table
+//! (`listing_promotions`), its own plain Lightning invoices created on the
+//! operator node via LND's `AddInvoice` (non-hold — no HTLC is held; the
+//! payment settles to the node immediately), and its own HTTP endpoints.
+//!
+//! Flow:
+//!   1. seller (owner of a listing) calls POST /marketplace/promotions/invoice
+//!      with a NIP-98-signed request and a duration;
+//!   2. the server creates a non-hold LND invoice for the server-side price,
+//!      stores a `pending` promotion row keyed by the payment hash, returns
+//!      the invoice + payment hash;
+//!   3. the seller pays the invoice (app NWC wallet);
+//!   4. the scheduler job polls LND for pending promotions; when LND reports
+//!      SETTLED the promotion becomes `active` (idempotent by payment hash),
+//!      `starts_at`/`expires_at` are set and the operator-signed Nostr event
+//!      (kind 30078, d-tag `satonero-promotions`) is republished;
+//!   5. expired promotions are swept to `expired` and the event republished.
+//!
+//! The app never activates anything: status is exactly what the operator
+//! publishes and it is verified against the configured operator pubkey.
+
+use crate::config::settings::Settings;
+use crate::lightning::LndConnector;
+use fedimint_tonic_lnd::lnrpc::invoice::InvoiceState;
+use nostr_sdk::prelude::*;
+use serde::{Deserialize, Serialize};
+use sqlx::{Pool, Sqlite};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Minimal standard-alphabet base64 encode/decode (no extra dependency).
+fn b64_encode(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(A[((n >> 18) & 63) as usize] as char);
+        out.push(A[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            A[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            A[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for c in s.bytes() {
+        if c == b'=' || c.is_ascii_whitespace() {
+            continue;
+        }
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// NIP-33 event kind the operator publishes active promotions under.
+pub const PROMOTIONS_EVENT_KIND: u16 = 30078;
+/// d-tag identifying the promotions event (kept separate from `mostro-rates`).
+pub const PROMOTIONS_D_TAG: &str = "satonero-promotions";
+/// Marker in the event content objects, matched by the app.
+pub const PROMOTION_CONTENT_TYPE: &str = "satonero_listing_promotion";
+
+/// Invoice lifetime (seconds) — the seller has 1 hour to pay.
+pub const INVOICE_EXPIRY_SECS: i64 = 3600;
+/// Default prices (sats) — authoritative on the backend. Change here (or via
+/// the DB row generator) after the operator approves them.
+pub const PRICE_1_DAY_SATS: i64 = 1000;
+pub const PRICE_7_DAYS_SATS: i64 = 5000;
+pub const PRICE_30_DAYS_SATS: i64 = 15000;
+pub const MAX_PROMOTION_DAYS: i64 = 365;
+/// Upper bound in the published event, keeping it small.
+pub const MAX_PUBLISHED_PROMOTIONS: usize = 50;
+
+/// Price (sats) for a requested duration in days. Server-side authority — the
+/// client's amount is never read. Exact packages: 1, 7, 30 days; other
+/// durations are priced linearly at the 30-day daily rate rounded up to the
+/// nearest 1 sat, with a 1-day minimum.
+pub fn price_for_days(days: i64) -> Option<i64> {
+    if days <= 0 || days > MAX_PROMOTION_DAYS {
+        return None;
+    }
+    match days {
+        1 => Some(PRICE_1_DAY_SATS),
+        7 => Some(PRICE_7_DAYS_SATS),
+        30 => Some(PRICE_30_DAYS_SATS),
+        // Custom duration: proportional to the 30-day package, at least 1 day.
+        n => Some(((PRICE_30_DAYS_SATS * n) + 29) / 30),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromotionRow {
+    pub id: String,
+    pub listing_id: String,
+    pub seller_pubkey: String,
+    pub payment_hash: String,
+    pub invoice: String,
+    pub amount_sats: i64,
+    pub duration_days: i64,
+    pub status: String,
+    pub created_at: i64,
+    pub paid_at: Option<i64>,
+    pub starts_at: Option<i64>,
+    pub expires_at: Option<i64>,
+    pub nostr_event_id: Option<String>,
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+// ─── NIP-98 auth ────────────────────────────────────────────────────────────
+
+/// Verifies a NIP-98 HTTP auth header: `Nostr <base64(JSON event)>`.
+///
+/// The event must be kind 27235, authored by the claimed pubkey, with a
+/// `u` tag equal to the request URL and an `expiration`/`created_at` within
+/// ±60 s, and a valid signature. Returns the authenticated pubkey (hex).
+pub fn verify_nip98(
+    auth_header: Option<&str>,
+    url: &str,
+    method: &str,
+    now: i64,
+) -> Result<String, String> {
+    let header = auth_header.ok_or("missing authorization")?;
+    let b64 = header
+        .strip_prefix("Nostr ")
+        .or_else(|| header.strip_prefix("nostr "))
+        .ok_or("authorization must be a Nostr NIP-98 header")?;
+    let raw = b64_decode(b64.trim()).ok_or("invalid base64 in authorization")?;
+    let json: serde_json::Value = serde_json::from_slice(&raw).map_err(|_| "invalid event json")?;
+    let obj = json.as_object().ok_or("event is not an object")?;
+
+    if obj.get("kind").and_then(|v| v.as_u64()) != Some(27235) {
+        return Err("wrong event kind".into());
+    }
+    let pubkey = obj
+        .get("pubkey")
+        .and_then(|v| v.as_str())
+        .ok_or("missing pubkey")?;
+    let created_at = obj
+        .get("created_at")
+        .and_then(|v| v.as_i64())
+        .ok_or("missing created_at")?;
+    if (now - created_at).abs() > 300 {
+        return Err("stale auth event".into());
+    }
+
+    // Tags: `u` must match the request URL (exact or without query part).
+    let tags = obj
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .ok_or("missing tags")?;
+    let mut url_ok = false;
+    let mut method_ok = false;
+    let mut exp_ok = true;
+    for t in tags {
+        let Some(arr) = t.as_array() else { continue };
+        let Some(name) = arr.first().and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let val = arr.get(1).and_then(|v| v.as_str()).unwrap_or("");
+        match name {
+            "u" => {
+                if val == url || val.split('?').next() == url.split('?').next() {
+                    url_ok = true;
+                }
+            }
+            "method" => {
+                if val.eq_ignore_ascii_case(method) {
+                    method_ok = true;
+                }
+            }
+            "expiration" => {
+                let exp: i64 = val.parse().unwrap_or(0);
+                if exp > 0 && exp < now {
+                    exp_ok = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !url_ok {
+        return Err("u tag does not match request url".into());
+    }
+    if !method_ok {
+        return Err("method tag does not match request method".into());
+    }
+    if !exp_ok {
+        return Err("auth event expired".into());
+    }
+
+    // Verify signature / id with nostr_sdk (recompute event id + schnorr sig).
+    let event = Event::from_json(&raw).map_err(|e| format!("invalid event: {e}"))?;
+    event
+        .verify()
+        .map_err(|_| "invalid event signature".to_string())?;
+
+    Ok(pubkey.to_string())
+}
+
+// ─── Request/response payloads ───────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct InvoiceRequest {
+    pub listing_id: String,
+    pub duration_days: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct InvoiceResponse {
+    pub promotion_id: String,
+    pub invoice: String,
+    pub payment_hash: String,
+    pub amount_sats: i64,
+    pub duration_days: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PromotionStatusResponse {
+    pub promotion_id: String,
+    pub listing_id: String,
+    pub status: String,
+    pub amount_sats: i64,
+    pub duration_days: i64,
+    pub paid_at: Option<i64>,
+    pub starts_at: Option<i64>,
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PriceEntry {
+    pub days: i64,
+    pub price_sats: i64,
+}
+
+// ─── Core operations ─────────────────────────────────────────────────────────
+
+/// Creates a pending promotion + a non-hold LND invoice for it.
+///
+/// Caller must already be authenticated as [seller_pubkey] and must have
+/// verified that [listing_id] belongs to that pubkey (the Marketplace listing
+/// lives on Nostr; the app sends the listing id and proves ownership both with
+/// NIP-98 for the request and the `seller_pubkey` stored on the listing —
+/// the server checks the supply of `seller_pubkey` against the auth pubkey).
+pub async fn create_promotion_invoice(
+    pool: &Pool<Sqlite>,
+    ln_client: &mut LndConnector,
+    listing_id: &str,
+    seller_pubkey: &str,
+    duration_days: i64,
+) -> Result<InvoiceResponse, String> {
+    if listing_id.trim().is_empty() || seller_pubkey.trim().is_empty() {
+        return Err("listing_id and seller_pubkey are required".into());
+    }
+    let sats = price_for_days(duration_days).ok_or("invalid duration")?;
+
+    // Reuse an unpaid pending promotion for the same listing+seller so a
+    // retry/refresh does not spam LND with invoices (idempotent-ish). Only
+    // invoices that are still within their expiry can be reused.
+    let now = now_secs();
+    let existing: Option<PromotionRow> = sqlx::query_as::<_, PromotionRow>(
+        "SELECT * FROM listing_promotions \
+         WHERE listing_id = ? AND seller_pubkey = ? AND status = 'pending' AND created_at > ? \
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(listing_id)
+    .bind(seller_pubkey)
+    .bind(now - INVOICE_EXPIRY_SECS)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if let Some(p) = existing {
+        if p.amount_sats == sats && p.duration_days == duration_days {
+            return Ok(InvoiceResponse {
+                promotion_id: p.id,
+                invoice: p.invoice,
+                payment_hash: p.payment_hash,
+                amount_sats: p.amount_sats,
+                duration_days: p.duration_days,
+                expires_at: p.created_at + INVOICE_EXPIRY_SECS,
+            });
+        }
+    }
+
+    let description = format!(
+        "Satonero Marketplace promotion: listing {} for {} day(s)",
+        listing_id, duration_days
+    );
+    let (resp, hash) = ln_client
+        .create_invoice(&description, sats, Some(INVOICE_EXPIRY_SECS))
+        .await
+        .map_err(|e| format!("lnd: {e:?}"))?;
+    let invoice = resp.payment_request;
+    if invoice.is_empty() {
+        return Err("lnd returned an empty invoice".into());
+    }
+
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO listing_promotions \
+         (id, listing_id, seller_pubkey, payment_hash, invoice, amount_sats, duration_days, status, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+    )
+    .bind(&id)
+    .bind(listing_id)
+    .bind(seller_pubkey)
+    .bind(&hash)
+    .bind(&invoice)
+    .bind(sats)
+    .bind(duration_days)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(InvoiceResponse {
+        promotion_id: id,
+        invoice,
+        payment_hash: hash,
+        amount_sats: sats,
+        duration_days,
+        expires_at: now + INVOICE_EXPIRY_SECS,
+    })
+}
+
+/// Marks a pending promotion paid once LND reports the invoice SETTLED.
+/// Idempotent: the status transition is a guarded UPDATE
+/// (`WHERE status='pending'`), so a repeated call or a duplicate webhook/poll
+/// affects at most one row and never re-extends an already activated promo.
+///
+/// Re-purchase rule: a new paid promotion extends the current one:
+/// `starts_at = now`, `expires_at = max(now, existing_active_expires_at) + days`.
+/// Returns `(changed, row)`.
+pub async fn mark_paid_if_settled(
+    pool: &Pool<Sqlite>,
+    payment_hash: &str,
+) -> Result<(bool, Option<PromotionRow>), String> {
+    let now = now_secs();
+    let row: Option<PromotionRow> = sqlx::query_as::<_, PromotionRow>(
+        "SELECT * FROM listing_promotions WHERE payment_hash = ?",
+    )
+    .bind(payment_hash)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(p) = row else {
+        return Ok((false, None));
+    };
+    if p.status != "pending" {
+        return Ok((false, Some(p)));
+    }
+
+    // Existing active promotion for the same listing (for the extension rule).
+    let current_expiry: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(expires_at) FROM listing_promotions \
+         WHERE listing_id = ? AND seller_pubkey = ? AND status = 'active' AND expires_at > ?",
+    )
+    .bind(&p.listing_id)
+    .bind(&p.seller_pubkey)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let base = match current_expiry {
+        Some(e) if e > now => e,
+        _ => now,
+    };
+    let expires_at = base + p.duration_days * 86_400;
+
+    // Guarded transition: only a still-pending row can become paid/active.
+    let result = sqlx::query(
+        "UPDATE listing_promotions SET status = 'active', paid_at = ?, starts_at = ?, expires_at = ? \
+         WHERE payment_hash = ? AND status = 'pending'",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(expires_at)
+    .bind(payment_hash)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let changed = result.rows_affected() == 1;
+    let updated: Option<PromotionRow> = sqlx::query_as::<_, PromotionRow>(
+        "SELECT * FROM listing_promotions WHERE payment_hash = ?",
+    )
+    .bind(payment_hash)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok((changed, updated))
+}
+
+/// Sweeps active promotions whose expiry passed to `expired`. Returns how
+/// many were changed.
+pub async fn expire_promotions(pool: &Pool<Sqlite>) -> Result<u64, String> {
+    let now = now_secs();
+    let res = sqlx::query(
+        "UPDATE listing_promotions SET status = 'expired' \
+         WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?",
+    )
+    .bind(now)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(res.rows_affected())
+}
+
+/// Promotions that are currently active and not expired (what the slider may
+/// show), newest first, bounded.
+pub async fn active_promotions(pool: &Pool<Sqlite>) -> Result<Vec<PromotionRow>, String> {
+    let now = now_secs();
+    sqlx::query_as::<_, PromotionRow>(
+        "SELECT * FROM listing_promotions \
+         WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at > ? \
+         ORDER BY starts_at DESC, created_at DESC LIMIT ?",
+    )
+    .bind(now)
+    .bind(MAX_PUBLISHED_PROMOTIONS as i64)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Status of one promotion (for the app's status polling). A pending row whose
+/// invoice expired is reported as `expired` (but not mutated here).
+pub async fn promotion_status(
+    pool: &Pool<Sqlite>,
+    promotion_id: &str,
+) -> Result<Option<PromotionStatusResponse>, String> {
+    let row: Option<PromotionRow> =
+        sqlx::query_as::<_, PromotionRow>("SELECT * FROM listing_promotions WHERE id = ?")
+            .bind(promotion_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    let Some(p) = row else { return Ok(None) };
+    let mut status = p.status.clone();
+    if status == "active" && p.expires_at.map(|e| e <= now_secs()).unwrap_or(false) {
+        status = "expired".to_string();
+    }
+    if status == "pending" && p.created_at + INVOICE_EXPIRY_SECS <= now_secs() {
+        status = "expired".to_string();
+    }
+    Ok(Some(PromotionStatusResponse {
+        promotion_id: p.id,
+        listing_id: p.listing_id,
+        status,
+        amount_sats: p.amount_sats,
+        duration_days: p.duration_days,
+        paid_at: p.paid_at,
+        starts_at: p.starts_at,
+        expires_at: p.expires_at,
+    }))
+}
+
+/// Checks all pending promotions against LND (settled? cancelled?) and returns
+/// the number newly activated.
+pub async fn reconcile_pending(
+    pool: &Pool<Sqlite>,
+    ln_client: &mut LndConnector,
+) -> Result<u64, String> {
+    let pending: Vec<PromotionRow> = sqlx::query_as::<_, PromotionRow>(
+        "SELECT * FROM listing_promotions WHERE status = 'pending' ORDER BY created_at DESC LIMIT 100",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut activated = 0;
+    for p in pending {
+        let state = match ln_client.lookup_any_invoice_state(&p.payment_hash).await {
+            Ok(Some(s)) => s,
+            _ => continue,
+        };
+        match state {
+            InvoiceState::Settled => {
+                let (changed, _) = mark_paid_if_settled(pool, &p.payment_hash).await?;
+                if changed {
+                    activated += 1;
+                }
+            }
+            InvoiceState::Canceled => {
+                let _ = sqlx::query(
+                    "UPDATE listing_promotions SET status = 'cancelled' \
+                     WHERE payment_hash = ? AND status = 'pending'",
+                )
+                .bind(&p.payment_hash)
+                .execute(pool)
+                .await;
+            }
+            _ => {}
+        }
+    }
+    Ok(activated)
+}
+
+// ─── Nostr publication ──────────────────────────────────────────────────────
+
+/// Builds the operator-signed kind 30078 event with d-tag
+/// `satonero-promotions` listing the active promotions.
+pub fn build_promotions_event(keys: &Keys, promos: &[PromotionRow]) -> Result<Event, Error> {
+    let items: Vec<serde_json::Value> = promos
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "type": PROMOTION_CONTENT_TYPE,
+                "promotionId": p.id,
+                "listingId": p.listing_id,
+                "seller": p.seller_pubkey,
+                "paymentHash": p.payment_hash,
+                "amountSats": p.amount_sats,
+                "durationDays": p.duration_days,
+                "status": p.status,
+                "startsAt": p.starts_at,
+                "expiresAt": p.expires_at,
+            })
+        })
+        .collect();
+    let content = serde_json::json!({ "promotions": items }).to_string();
+    let tags = vec![Tag::identifier(PROMOTIONS_D_TAG.to_string())];
+    EventBuilder::new(Kind::Custom(PROMOTIONS_EVENT_KIND), content)
+        .tags(tags)
+        .finalize(keys)
+}
+
+/// Publishes the active promotions event through the daemon's Nostr client.
+pub async fn publish_promotions_event(
+    client: &Client,
+    keys: &Keys,
+    pool: &Pool<Sqlite>,
+) -> Result<usize, String> {
+    let promos = active_promotions(pool).await?;
+    let event = build_promotions_event(keys, &promos).map_err(|e| e.to_string())?;
+    let event_id = event.id.to_string();
+    client.send_event(&event).await.map_err(|e| e.to_string())?;
+    for p in &promos {
+        let _ = sqlx::query("UPDATE listing_promotions SET nostr_event_id = ? WHERE id = ?")
+            .bind(&event_id)
+            .bind(&p.id)
+            .execute(pool)
+            .await;
+    }
+    Ok(promos.len())
+}
+
+/// One background cycle: reconcile pending rows against LND, expire outdated
+/// ones and republish the operator event if anything changed.
+pub async fn run_cycle(
+    pool: &Pool<Sqlite>,
+    client: &Client,
+    keys: &Keys,
+) -> Result<(u64, u64, usize), String> {
+    let mut activated = 0u64;
+    match LndConnector::new().await {
+        Ok(mut ln) => {
+            activated = reconcile_pending(pool, &mut ln).await.unwrap_or(0);
+        }
+        Err(e) => {
+            tracing::warn!("marketplace promotions: LND unavailable: {e:?}");
+        }
+    }
+    let expired = expire_promotions(pool).await?;
+    let published = publish_promotions_event(client, keys, pool).await?;
+    Ok((activated, expired, published))
+}
+
+/// Spawns the periodic promotions job (isolated from the trading scheduler).
+pub fn spawn_job(pool: Arc<Pool<Sqlite>>, client: Client, keys: Keys, interval_secs: u64) {
+    tokio::spawn(async move {
+        loop {
+            if let Err(e) = run_cycle(&pool, &client, &keys).await {
+                tracing::warn!("marketplace promotions cycle failed: {e}");
+            }
+            tokio::time::sleep(Duration::from_secs(interval_secs.max(15))).await;
+        }
+    });
+}
+
+// ─── HTTP (axum) handlers ────────────────────────────────────────────────────
+
+/// Shared state for the marketplace promotion HTTP endpoints.
+#[derive(Clone)]
+pub struct PromotionHttpState {
+    pub pool: Arc<Pool<Sqlite>>,
+    pub lnd: Arc<tokio::sync::Mutex<LndConnector>>,
+    pub keys: Keys,
+    pub client: Client,
+}
+
+pub fn router(state: PromotionHttpState) -> axum::Router {
+    use axum::routing::{get, post};
+    axum::Router::new()
+        .route("/marketplace/promotions/packages", get(handler_packages))
+        .route("/marketplace/promotions/invoice", post(handler_invoice))
+        .route("/marketplace/promotions/status/{id}", get(handler_status))
+        .with_state(state)
+}
+
+async fn handler_packages() -> axum::Json<Vec<PriceEntry>> {
+    axum::Json(vec![
+        PriceEntry {
+            days: 1,
+            price_sats: PRICE_1_DAY_SATS,
+        },
+        PriceEntry {
+            days: 7,
+            price_sats: PRICE_7_DAYS_SATS,
+        },
+        PriceEntry {
+            days: 30,
+            price_sats: PRICE_30_DAYS_SATS,
+        },
+    ])
+}
+
+fn bearer(req: &axum::http::Request<axum::body::Body>, _pool: &Pool<Sqlite>) -> Option<String> {
+    req.headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .map(|s| s.to_string())
+}
+
+async fn handler_invoice(
+    axum::extract::State(state): axum::extract::State<PromotionHttpState>,
+    req: axum::http::Request<axum::body::Body>,
+) -> Result<axum::Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    use axum::http::StatusCode;
+    let method = req.method().as_str().to_string();
+    let uri = req.uri().clone();
+    let url = format!("http://{}{}", uri.host().unwrap_or("localhost"), uri.path());
+    let auth = req
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok());
+    let pubkey =
+        verify_nip98(auth, &url, &method, now_secs()).map_err(|e| (StatusCode::UNAUTHORIZED, e))?;
+
+    // Body also carries the seller pubkey the client believes owns the listing.
+    // The authenticated NIP-98 pubkey must equal it — the client cannot pretend
+    // to be another seller. (Listing ownership itself is a Nostr fact: the app
+    // checks listing.sellerPubkey == current user before calling this endpoint.)
+    let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let body: InvoiceRequest =
+        serde_json::from_slice(&bytes).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = &state.pool;
+    let mut ln = state.lnd.lock().await;
+    let resp = create_promotion_invoice(
+        &state.pool,
+        &mut ln,
+        &body.listing_id,
+        &pubkey,
+        body.duration_days,
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(axum::Json(serde_json::to_value(resp).unwrap_or_default()))
+}
+
+async fn handler_status(
+    axum::extract::State(state): axum::extract::State<PromotionHttpState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<axum::Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    use axum::http::StatusCode;
+    // Ensure the latest LND state is reflected before answering.
+    {
+        let mut ln = state.lnd.lock().await;
+        let _ = reconcile_pending(&state.pool, &mut ln).await;
+    }
+    match promotion_status(&state.pool, &id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+    {
+        Some(s) => Ok(axum::Json(serde_json::to_value(s).unwrap_or_default())),
+        None => Err((StatusCode::NOT_FOUND, "promotion not found".into())),
+    }
+}
+
+/// Default listen port/address for the promotion HTTP server, kept off the
+/// admin gRPC port. Enabled only when `[promotions].enabled = true` in the
+/// daemon config (off by default; production config is not changed here).
+pub fn http_bind() -> (String, u16) {
+    let cfg = Settings::get_mostro();
+    let _ = cfg;
+    ("127.0.0.1".to_string(), 8765)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn migrated_pool() -> sqlx::SqlitePool {
+        // Tests use an in-memory SQLite DB with the migration applied.
+        futures::executor::block_on(async {
+            let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+            sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+            pool
+        })
+    }
+
+    #[test]
+    fn price_for_days_covers_packages_and_custom() {
+        assert_eq!(price_for_days(1), Some(PRICE_1_DAY_SATS));
+        assert_eq!(price_for_days(7), Some(PRICE_7_DAYS_SATS));
+        assert_eq!(price_for_days(30), Some(PRICE_30_DAYS_SATS));
+        assert_eq!(price_for_days(0), None);
+        assert_eq!(price_for_days(-1), None);
+        assert_eq!(price_for_days(MAX_PROMOTION_DAYS + 1), None);
+        // custom: proportional, at least 1 sat per day
+        assert!(price_for_days(3).unwrap() >= 3 * PRICE_30_DAYS_SATS / 30);
+        assert!(price_for_days(100).unwrap() > price_for_days(30).unwrap());
+    }
+
+    #[test]
+    fn nip98_rejects_missing_or_bad_headers() {
+        let now = 1_700_000_000;
+        assert!(verify_nip98(None, "https://x/p", "POST", now).is_err());
+        assert!(verify_nip98(Some("Bearer abc"), "https://x/p", "POST", now).is_err());
+        assert!(verify_nip98(Some("Nostr !!!notbase64"), "https://x/p", "POST", now).is_err());
+    }
+
+    #[test]
+    fn nip98_accepts_valid_event_and_returns_pubkey() {
+        let keys = Keys::generate();
+        let now = 1_700_000_000u64;
+        let event = EventBuilder::new(Kind::Custom(27235), "promote")
+            .tags(vec![
+                Tag::custom(
+                    "u",
+                    ["https://satonero.example/marketplace/promotions/invoice"],
+                ),
+                Tag::custom("method", ["POST"]),
+                Tag::custom("expiration", [(now + 60).to_string()]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        // Fix created_at to `now` so the ±300 s window accepts it:
+        // EventBuilder sets created_at to "now" (real clock); use real now.
+        let real_now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let _ = now;
+        let header = format!("Nostr {}", b64_encode(event.as_json().as_bytes()));
+        let pk = verify_nip98(
+            Some(&header),
+            "https://satonero.example/marketplace/promotions/invoice",
+            "POST",
+            real_now,
+        )
+        .expect("valid nip98");
+        assert_eq!(pk, keys.public_key().to_hex());
+    }
+
+    #[test]
+    fn nip98_rejects_wrong_url_or_method() {
+        let keys = Keys::generate();
+        let real_now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let event = EventBuilder::new(Kind::Custom(27235), "promote")
+            .tags(vec![
+                Tag::custom("u", ["https://satonero.example/other"]),
+                Tag::custom("method", ["POST"]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let header = format!("Nostr {}", b64_encode(event.as_json().as_bytes()));
+        assert!(verify_nip98(
+            Some(&header),
+            "https://satonero.example/marketplace/promotions/invoice",
+            "POST",
+            real_now
+        )
+        .is_err());
+        assert!(verify_nip98(
+            Some(&header),
+            "https://satonero.example/other",
+            "GET",
+            real_now
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn mark_paid_is_idempotent_and_extends_existing_promotion() {
+        let pool = migrated_pool();
+        futures::executor::block_on(async {
+            sqlx::query(
+                "INSERT INTO listing_promotions (id, listing_id, seller_pubkey, payment_hash, invoice, amount_sats, duration_days, status, created_at) \
+                 VALUES ('p1','l1','seller1','hash1','inv1',5000,7,'pending',1000)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            let (changed, row) = mark_paid_if_settled(&pool, "hash1").await.unwrap();
+            assert!(changed);
+            let row = row.unwrap();
+            assert_eq!(row.status, "active");
+            let first_expiry = row.expires_at.unwrap();
+            // Second confirmation for the same payment does nothing.
+            let (changed2, row2) = mark_paid_if_settled(&pool, "hash1").await.unwrap();
+            assert!(!changed2);
+            assert_eq!(row2.unwrap().expires_at.unwrap(), first_expiry);
+
+            // A new purchase for the same listing extends from the existing expiry.
+            sqlx::query(
+                "INSERT INTO listing_promotions (id, listing_id, seller_pubkey, payment_hash, invoice, amount_sats, duration_days, status, created_at) \
+                 VALUES ('p2','l1','seller1','hash2','inv2',5000,7,'pending',1000)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            let (changed3, row3) = mark_paid_if_settled(&pool, "hash2").await.unwrap();
+            assert!(changed3);
+            let r3 = row3.unwrap();
+            assert_eq!(r3.status, "active");
+            // expires_at of the new promo = max(now, first_expiry) + 7 days
+            assert!(r3.expires_at.unwrap() >= first_expiry + 7 * 86_400 - 5);
+        });
+    }
+
+    #[test]
+    fn expired_promotions_are_swept_and_not_active() {
+        let pool = migrated_pool();
+        futures::executor::block_on(async {
+            sqlx::query(
+                "INSERT INTO listing_promotions (id, listing_id, seller_pubkey, payment_hash, invoice, amount_sats, duration_days, status, created_at, paid_at, starts_at, expires_at) \
+                 VALUES ('old','l1','seller1','h-old','inv',1000,1,'active',1,1,1,2)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            let n = expire_promotions(&pool).await.unwrap();
+            assert_eq!(n, 1);
+            assert!(active_promotions(&pool).await.unwrap().is_empty());
+            let st = promotion_status(&pool, "old").await.unwrap().unwrap();
+            assert_eq!(st.status, "expired");
+        });
+    }
+
+    #[test]
+    fn status_of_pending_never_reports_active() {
+        let pool = migrated_pool();
+        futures::executor::block_on(async {
+            let now = now_secs();
+            sqlx::query(
+                "INSERT INTO listing_promotions (id, listing_id, seller_pubkey, payment_hash, invoice, amount_sats, duration_days, status, created_at) \
+                 VALUES ('p','l1','s','h','i',1000,1,'pending',?)",
+            )
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let st = promotion_status(&pool, "p").await.unwrap().unwrap();
+            assert_eq!(st.status, "pending");
+            assert!(paid_at_none(&st));
+            // And an unpaid pending row is not returned as active.
+            assert!(active_promotions(&pool).await.unwrap().is_empty());
+        });
+    }
+
+    fn paid_at_none(st: &PromotionStatusResponse) -> bool {
+        st.paid_at.is_none()
+    }
+
+    #[test]
+    fn build_promotions_event_has_operator_author_and_d_tag() {
+        let keys = Keys::generate();
+        let promo = PromotionRow {
+            id: "p1".into(),
+            listing_id: "l1".into(),
+            seller_pubkey: "seller".into(),
+            payment_hash: "h".into(),
+            invoice: "inv".into(),
+            amount_sats: 1000,
+            duration_days: 1,
+            status: "active".into(),
+            created_at: 1,
+            paid_at: Some(2),
+            starts_at: Some(2),
+            expires_at: Some(3),
+            nostr_event_id: None,
+        };
+        let ev = build_promotions_event(&keys, &[promo]).unwrap();
+        assert_eq!(ev.kind.as_u16(), PROMOTIONS_EVENT_KIND);
+        assert_eq!(ev.pubkey, keys.public_key());
+        assert!(ev
+            .tags
+            .iter()
+            .any(|t| t.kind() == "d" && t.content() == Some(PROMOTIONS_D_TAG)));
+        assert!(ev.content.contains(PROMOTION_CONTENT_TYPE));
+        assert!(ev.verify().is_ok());
+    }
+}

@@ -81,6 +81,7 @@ fn run_setup_wizard(settings_dir: &Path, config_file_path: &Path) -> Result<Sett
         payer_history: None,
         health: Default::default(),
         reputation_export: None,
+        marketplace_promotions: None,
     };
 
     let toml_content = toml::to_string_pretty(&settings)

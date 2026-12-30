@@ -1100,6 +1100,69 @@ pub struct NostrSettings {
     /// Nostr relays list
     pub relays: Vec<String>,
 }
+/// Marketplace paid listing promotions (featured slider) — isolated.
+///
+/// Opt-in: when the whole `[marketplace_promotions]` section is absent the
+/// feature is inert (no HTTP listener, no scheduler job, no Nostr event).
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct MarketplacePromotionsSettings {
+    /// Master switch for the Marketplace promotion backend.
+    #[serde(default)]
+    pub enabled: bool,
+    /// HTTP listen address for the promotion endpoints.
+    #[serde(default = "default_promotions_listen_address")]
+    pub listen_address: String,
+    /// HTTP listen port for the promotion endpoints.
+    #[serde(default = "default_promotions_port")]
+    pub port: u16,
+    /// How often the background job reconciles LND payments, sweeps expired
+    /// promotions and republishes the operator's Nostr event (seconds).
+    #[serde(default = "default_promotions_interval")]
+    pub reconcile_interval_seconds: u64,
+    /// Price (sats) for a 1-day promotion.
+    #[serde(default = "default_promotions_price_1d")]
+    pub price_1_day_sats: i64,
+    /// Price (sats) for a 7-day promotion.
+    #[serde(default = "default_promotions_price_7d")]
+    pub price_7_days_sats: i64,
+    /// Price (sats) for a 30-day promotion.
+    #[serde(default = "default_promotions_price_30d")]
+    pub price_30_days_sats: i64,
+}
+
+fn default_promotions_listen_address() -> String {
+    "127.0.0.1".to_string()
+}
+fn default_promotions_port() -> u16 {
+    8765
+}
+fn default_promotions_interval() -> u64 {
+    30
+}
+fn default_promotions_price_1d() -> i64 {
+    1000
+}
+fn default_promotions_price_7d() -> i64 {
+    5000
+}
+fn default_promotions_price_30d() -> i64 {
+    15000
+}
+
+impl Default for MarketplacePromotionsSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen_address: default_promotions_listen_address(),
+            port: default_promotions_port(),
+            reconcile_interval_seconds: default_promotions_interval(),
+            price_1_day_sats: default_promotions_price_1d(),
+            price_7_days_sats: default_promotions_price_7d(),
+            price_30_days_sats: default_promotions_price_30d(),
+        }
+    }
+}
+
 /// RPC configuration settings
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct RpcSettings {
