@@ -116,7 +116,7 @@ pub fn price_for_days(days: i64) -> Option<i64> {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct PromotionRow {
     pub id: String,
     pub listing_id: String,
@@ -534,7 +534,10 @@ pub async fn reconcile_pending(
 
 /// Builds the operator-signed kind 30078 event with d-tag
 /// `satonero-promotions` listing the active promotions.
-pub fn build_promotions_event(keys: &Keys, promos: &[PromotionRow]) -> Result<Event, Error> {
+pub fn build_promotions_event(
+    keys: &Keys,
+    promos: &[PromotionRow],
+) -> Result<Event, nostr_sdk::error::Error> {
     let items: Vec<serde_json::Value> = promos
         .iter()
         .map(|p| {

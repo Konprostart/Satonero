@@ -8,6 +8,7 @@ pub mod escrow;
 pub mod flow;
 pub mod lightning;
 pub mod lnurl;
+pub mod marketplace_promotions;
 pub mod messages;
 pub mod nip33;
 pub mod price;
@@ -17,7 +18,6 @@ pub mod scheduler;
 pub mod spam_gate;
 pub mod telegram;
 pub mod util;
-pub mod marketplace_promotions;
 
 /// Convenience alias mirroring the one `nostr` (pre-0.45) used to re-export
 /// via `nostr_sdk::prelude::*`; nostr 0.45 dropped it, so it's recreated here
@@ -543,7 +543,9 @@ async fn start_marketplace_promotions(ctx: &AppContext, client: &Client, keys: &
                             tracing::error!("marketplace promotions HTTP error: {e}");
                         }
                     }
-                    Err(e) => tracing::error!("marketplace promotions HTTP bind {addr} failed: {e}"),
+                    Err(e) => {
+                        tracing::error!("marketplace promotions HTTP bind {addr} failed: {e}")
+                    }
                 }
             });
         }
