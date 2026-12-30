@@ -503,7 +503,7 @@ async fn main() -> Result<()> {
     // Marketplace paid listing promotions: isolated opt-in subsystem. When
     // `[marketplace_promotions].enabled = true` the HTTP endpoints and the
     // reconcile/publish job start; otherwise nothing changes for the node.
-    start_marketplace_promotions(&ctx, &client, &mostro_keys).await;
+    start_marketplace_promotions(&ctx, client, mostro_keys).await;
 
     // Run the Mostro and be happy!!
     run(ctx, &mut ln_client).await

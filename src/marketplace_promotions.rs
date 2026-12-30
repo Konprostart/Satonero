@@ -31,6 +31,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Minimal standard-alphabet base64 encode/decode (no extra dependency).
+#[cfg(test)]
 fn b64_encode(bytes: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -650,13 +651,6 @@ async fn handler_packages() -> axum::Json<Vec<PriceEntry>> {
             price_sats: PRICE_30_DAYS_SATS,
         },
     ])
-}
-
-fn bearer(req: &axum::http::Request<axum::body::Body>, _pool: &Pool<Sqlite>) -> Option<String> {
-    req.headers()
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        .map(|s| s.to_string())
 }
 
 async fn handler_invoice(
