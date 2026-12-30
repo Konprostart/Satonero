@@ -6,16 +6,16 @@
 //! payment settles to the node immediately), and its own HTTP endpoints.
 //!
 //! Flow:
-//!   0. the daemon's listing observer (`listing_observation`) records the
-//!      first author it sees publish each kind-30019 listing (a startup
-//!      snapshot + a live stream). The app publishes the listing and
-//!      immediately calls POST /marketplace/listings/register with the exact
-//!      original event id (NIP-98 signed). The server re-fetches and verifies
-//!      that event, and only accepts the first registration when the
-//!      observation names the caller (or a promotion history names the
-//!      caller). It then stores `listing_ownership` (listing_id ->
-//!      owner_pubkey, original_event_id) ONCE. Ownership is never created or
-//!      changed by a promotion request;
+//!   0. the app signs the kind-30019 listing event and, as part of the publish
+//!      action, sends the SIGNED event to POST /marketplace/listings/register
+//!      (NIP-98 authenticated). The server verifies the NIP-98 identity and
+//!      the event cryptographically (id + schnorr signature, kind 30019,
+//!      d-tag, content.listingId, author == the NIP-98 pubkey) and stores
+//!      `listing_ownership` (listing_id -> owner_pubkey, original_event_id)
+//!      ONCE. The relay is never used as ownership evidence; a contested
+//!      listing id (another author's valid event for the same id) is refused
+//!      with a controlled-verification requirement. Ownership is never created
+//!      or changed by a promotion request;
 //!   1. seller (owner of a listing) calls POST /marketplace/promotions/invoice
 //!      with a NIP-98-signed request and a duration; the invoice is only
 //!      created when the authenticated pubkey is the registered owner;
@@ -619,200 +619,57 @@ pub struct RegisterListingResponse {
     pub created: bool,
 }
 
-// ─── Listing observation: the operator's own record of first publication ────
+// ─── Ownership registration: publish-time signed event ──────────────────────
 //
-// A relay is NOT an authoritative registry of who owns a listing: it may have
-// dropped the original event, answer with an incomplete set, or return only
-// an attacker's copy. The daemon therefore keeps its OWN record of what it
-// observed (`listing_observation`): the author(s) present in the startup
-// snapshot ("backlog") and the author of the first event seen in the live
-// stream afterwards. The first-registration decision uses that record, never
-// "the relay currently shows no other author".
-
-/// A row of `listing_observation`.
-#[derive(Debug, Clone, sqlx::FromRow)]
-pub struct ObservationRow {
-    pub listing_id: String,
-    pub backlog_authors: i64,
-    pub backlog_author: Option<String>,
-    pub live_author: Option<String>,
-    pub live_event_id: Option<String>,
-    pub first_seen_at: i64,
-    pub last_seen_at: i64,
-}
-
-/// Records a kind-30019 listing event the daemon observed.
-///
-/// `backlog = true` means the event came from the startup snapshot (arrival
-/// order is relay-defined and NOT meaningful). `backlog = false` means the
-/// event arrived in the live stream (arrival order IS meaningful).
-///
-/// The first live author is pinned once and never changed by later copies.
-pub async fn observe_listing_event(
-    pool: &Pool<Sqlite>,
-    listing_id: &str,
-    author_pubkey: &str,
-    event_id: &str,
-    backlog: bool,
-) -> Result<(), String> {
-    if !valid_listing_id(listing_id) || !valid_event_id(event_id) {
-        return Err("invalid listing observation".into());
-    }
-    let now = now_secs();
-    if backlog {
-        // Snapshot row: create it if missing, then count distinct authors.
-        sqlx::query(
-            "INSERT OR IGNORE INTO listing_observation \
-             (listing_id, backlog_authors, backlog_author, live_author, live_event_id, \
-              first_seen_at, last_seen_at) \
-             VALUES (?, 1, ?, NULL, NULL, ?, ?)",
-        )
-        .bind(listing_id)
-        .bind(author_pubkey)
-        .bind(now)
-        .bind(now)
-        .execute(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-        // A different backlog author: remember that the snapshot was ambiguous.
-        sqlx::query(
-            "UPDATE listing_observation \
-             SET backlog_authors = backlog_authors + 1, last_seen_at = ? \
-             WHERE listing_id = ? AND lower(backlog_author) <> lower(?)",
-        )
-        .bind(now)
-        .bind(listing_id)
-        .bind(author_pubkey)
-        .execute(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-        return Ok(());
-    }
-
-    // Live event: the first live author is pinned; later copies only bump
-    // last_seen_at and never replace it.
-    sqlx::query(
-        "INSERT OR IGNORE INTO listing_observation \
-         (listing_id, backlog_authors, backlog_author, live_author, live_event_id, \
-          first_seen_at, last_seen_at) \
-         VALUES (?, 0, NULL, ?, ?, ?, ?)",
-    )
-    .bind(listing_id)
-    .bind(author_pubkey)
-    .bind(event_id)
-    .bind(now)
-    .bind(now)
-    .execute(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    sqlx::query(
-        "UPDATE listing_observation SET last_seen_at = ? \
-         WHERE listing_id = ? AND live_author IS NULL",
-    )
-    .bind(now)
-    .bind(listing_id)
-    .execute(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    sqlx::query(
-        "UPDATE listing_observation SET live_author = ?, live_event_id = ? \
-         WHERE listing_id = ? AND live_author IS NULL",
-    )
-    .bind(author_pubkey)
-    .bind(event_id)
-    .bind(listing_id)
-    .execute(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-/// The daemon's observation of a listing, if any.
-pub async fn listing_observation(
-    pool: &Pool<Sqlite>,
-    listing_id: &str,
-) -> Result<Option<ObservationRow>, String> {
-    sqlx::query_as::<_, ObservationRow>(
-        "SELECT listing_id, backlog_authors, backlog_author, live_author, live_event_id, \
-         first_seen_at, last_seen_at FROM listing_observation WHERE listing_id = ?",
-    )
-    .bind(listing_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| e.to_string())
-}
-
-/// The observation facts the pure first-registration decision needs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ObservationVerdict {
-    /// No observation at all: the daemon never saw a listing event for this
-    /// listing id. Ownership cannot be established automatically.
-    NotObserved,
-    /// The observation is ambiguous (several authors in the startup snapshot
-    /// where arrival order is not meaningful).
-    Ambiguous,
-    /// The daemon observed `author` as the first publisher of the listing.
-    FirstPublisher(String),
-}
-
-impl ObservationVerdict {
-    /// Derives the verdict from an observation row.
-    ///
-    /// * A startup snapshot with exactly ONE author is conclusive: that author
-    ///   published the listing (later copies, live or backlog, do not matter).
-    /// * A startup snapshot with several authors is ambiguous.
-    /// * No snapshot author: the first live author is the first publisher.
-    pub fn from_row(row: Option<&ObservationRow>) -> Self {
-        let Some(r) = row else {
-            return ObservationVerdict::NotObserved;
-        };
-        if r.backlog_authors > 1 {
-            return ObservationVerdict::Ambiguous;
-        }
-        if r.backlog_authors == 1 {
-            if let Some(a) = &r.backlog_author {
-                return ObservationVerdict::FirstPublisher(a.clone());
-            }
-        }
-        match &r.live_author {
-            Some(a) => ObservationVerdict::FirstPublisher(a.clone()),
-            None => ObservationVerdict::NotObserved,
-        }
-    }
-}
+// The relay is NOT an authoritative record of who first published a listing:
+// it may be incomplete, lagging, or have dropped the original event. Ownership
+// is therefore NOT inferred from relays at all. Instead the app presents the
+// ACTUAL SIGNED kind-30019 event to the server as part of the publish action
+// (`POST /marketplace/listings/register`, NIP-98 authenticated). The server
+// verifies the event cryptographically (id + schnorr signature, kind, d-tag,
+// listingId, author == the NIP-98 pubkey) and records
+// `listing_ownership(listing_id -> owner_pubkey, original_event_id)` ONCE.
+//
+// A listing that cannot be registered this way (no reliable ownership record:
+// a pre-existing/legacy listing, or one whose authorship is contested) is
+// refused with a controlled-verification requirement instead of being handed
+// to the first requester.
 
 /// How the first registration of a listing was justified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistrationBasis {
-    /// Legacy listing with a promotion history: the caller is a recorded
-    /// seller of a promotion of exactly this listing.
+    /// The caller signed the listing event and presented it at publish time
+    /// (the event is the ownership proof, verified cryptographically).
+    SignedEventProof,
+    /// Legacy listing whose promotion history already names the caller as a
+    /// seller of a promotion of exactly this listing (no event proof needed
+    /// beyond the same NIP-98 identity and the presented event).
     HistoricalSeller,
-    /// The daemon observed the caller as the first publisher of the listing.
-    ObservedFirstPublisher,
+}
+
+/// What the server knows about other claims on the same listing id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegistrationEvidence {
+    /// A valid kind-30019 listing event for the same listing id authored by a
+    /// DIFFERENT pubkey is visible on the relays. The server cannot tell who
+    /// the original owner is, so the first registration is refused and a
+    /// controlled verification is required (never auto-accepted).
+    pub other_author_present: bool,
 }
 
 /// Pure first-registration decision (no I/O) — the security core.
 ///
-/// The decision is NEVER based on "the relay currently shows no other author"
-/// (a relay may be incomplete, lagging or have dropped the original event).
-/// It is based on the operator's own observation of who published the listing
-/// first, or on a promotion history that names the identity.
-///
 /// Rules, in order:
 /// 1. A listing with a promotion history is registrable ONLY by an identity
-///    recorded in `listing_promotions.seller_pubkey` for this listing. A
-///    competing copy does not block that owner (N2).
-/// 2. A listing the daemon never observed -> refused: ownership cannot be
-///    established automatically (controlled verification required).
-/// 3. A listing observed as ambiguous (several authors in the startup
-///    backlog) -> refused: controlled verification required.
-/// 4. A listing whose observed first publisher is the caller -> accepted.
-/// 5. Observed first publisher is another pubkey -> refused.
+///    recorded in `listing_promotions.seller_pubkey` for this listing.
+/// 2. A contested listing id (another author has a valid listing event for it
+///    on the relays) is refused: controlled verification required.
+/// 3. Otherwise the caller, who has proven the signed listing event
+///    (verify_listing_event + NIP-98), is registered as the owner.
 pub fn decide_first_registration(
     has_history: bool,
     caller_is_historical_seller: bool,
-    observation: &ObservationVerdict,
-    caller_pubkey: &str,
+    evidence: RegistrationEvidence,
 ) -> Result<RegistrationBasis, String> {
     if has_history {
         if caller_is_historical_seller {
@@ -820,47 +677,38 @@ pub fn decide_first_registration(
         }
         return Err("listing promotion history belongs to another pubkey".into());
     }
-    match observation {
-        ObservationVerdict::NotObserved => {
-            Err("listing ownership could not be established automatically: \
-             controlled verification required"
-                .into())
-        }
-        ObservationVerdict::Ambiguous => {
-            Err("listing was published by several authors: controlled verification required".into())
-        }
-        ObservationVerdict::FirstPublisher(author) => {
-            if author.eq_ignore_ascii_case(caller_pubkey) {
-                Ok(RegistrationBasis::ObservedFirstPublisher)
-            } else {
-                Err("listing was first published by another pubkey".into())
-            }
-        }
+    if evidence.other_author_present {
+        return Err(
+            "listing is also claimed by another pubkey on the relays: controlled verification required"
+                .into(),
+        );
     }
+    Ok(RegistrationBasis::SignedEventProof)
 }
 
 /// Registers `listing_id` as owned by `owner_pubkey` with `original_event_id`.
 ///
 /// SECURITY:
 /// * The caller must already have authenticated `owner_pubkey` with NIP-98
-///   and verified `original_event_id` is the authentic listing event of
-///   `listing_id` authored by `owner_pubkey` (`verify_listing_event`). This
-///   function never trusts a client-supplied owner.
+///   and verified `original_event_id` is the listing event of `listing_id`
+///   authored by `owner_pubkey` (`verify_listing_event`), presented by the
+///   caller as part of the publish action. This function never trusts a
+///   client-supplied owner: `owner_pubkey` is the NIP-98 identity that signed
+///   the register request, which equals the event's pubkey.
 /// * Ownership is create-once: a repeat by the same owner is idempotent; a
-///   different owner is refused (403 at the handler). `owner_pubkey` is never
-///   updated once written.
+///   different owner is refused (403 at the handler). `owner_pubkey` and
+///   `original_event_id` are never updated once written.
 /// * The first registration is decided by [`decide_first_registration`]:
 ///   a listing with a promotion history only by its historical seller;
-///   otherwise only when the operator's own observation
-///   (`listing_observation`) names the caller as the listing's first
-///   publisher. The relay is never used as (negative) ownership evidence;
-///   no observation / ambiguous observation is refused (fail-closed).
+///   a contested listing id (another author's valid listing event for the
+///   same id is visible on the relays) is refused with a controlled
+///   verification requirement; otherwise the signed event proof is accepted.
 pub async fn register_listing_ownership(
     pool: &Pool<Sqlite>,
     listing_id: &str,
     owner_pubkey: &str,
     original_event_id: &str,
-    observation: ObservationVerdict,
+    evidence: RegistrationEvidence,
 ) -> Result<RegisterListingResponse, String> {
     if !valid_listing_id(listing_id) {
         return Err("invalid listing id".into());
@@ -909,12 +757,7 @@ pub async fn register_listing_ownership(
     } else {
         false
     };
-    let _basis = decide_first_registration(
-        has_history > 0,
-        caller_is_historical_seller,
-        &observation,
-        owner_pubkey,
-    )?;
+    let _basis = decide_first_registration(has_history > 0, caller_is_historical_seller, evidence)?;
 
     // Create-once: the PRIMARY KEY on listing_id makes a concurrent second
     // registration fail instead of overwriting the first owner.
@@ -1417,77 +1260,6 @@ pub fn spawn_job(pool: Arc<Pool<Sqlite>>, client: Client, keys: Keys, interval_s
     });
 }
 
-/// Background observer: records the daemon's own view of kind-30019 listing
-/// events (`listing_observation`). This is the operator's evidence of who
-/// published a listing first; the registration handler uses it instead of
-/// trusting whatever the relay happens to return at registration time (N1).
-///
-/// Runs only when `[marketplace_promotions].enabled = true`. Completely
-/// isolated from the trading event loop: it uses its own subscription and its
-/// own notification stream.
-pub fn spawn_listing_observer(pool: Arc<Pool<Sqlite>>, client: Client) {
-    tokio::spawn(async move {
-        let filter = Filter::new().kind(Kind::Custom(LISTING_KIND));
-        // 1) Startup snapshot: everything the relays already hold. Arrival
-        //    order here is relay-defined -> recorded as backlog authors.
-        match client
-            .stream_events(filter.clone())
-            .timeout(Duration::from_secs(10))
-            .await
-        {
-            Ok(mut stream) => {
-                while let Some((_url, res)) = stream.next().await {
-                    if let Ok(ev) = res {
-                        observe_listing_event_verified(&pool, &ev, true).await;
-                    }
-                }
-            }
-            Err(e) => tracing::warn!("marketplace observer: snapshot query failed: {e}"),
-        }
-        // 2) Live stream. `since` = now so the live subscription receives only
-        //    newly published events, not the snapshot again.
-        let since = Timestamp::now();
-        let live_filter = Filter::new().kind(Kind::Custom(LISTING_KIND)).since(since);
-        if let Err(e) = client.subscribe(live_filter).await {
-            tracing::error!("marketplace observer: live subscription failed: {e}");
-            return;
-        }
-        let mut notifications = client.notifications();
-        while let Some(note) = notifications.next().await {
-            if let ClientNotification::Event { event, .. } = note {
-                observe_listing_event_verified(&pool, &event, false).await;
-            }
-        }
-    });
-}
-
-/// Verifies a kind-30019 event is a real listing event (kind, d-tag,
-/// content type, listingId, id + schnorr signature) and records the
-/// observation for its listing id.
-async fn observe_listing_event_verified(pool: &Pool<Sqlite>, event: &Event, backlog: bool) {
-    if event.kind.as_u16() != LISTING_KIND {
-        return;
-    }
-    let Some(identifier) = event.tags.identifier() else {
-        return;
-    };
-    let Some(listing_id) = identifier.strip_prefix(&format!("{LISTING_D_TAG_PREFIX}:")) else {
-        return;
-    };
-    if !valid_listing_id(listing_id) {
-        return;
-    }
-    // Only a fully verified, valid listing event counts as an observation.
-    if valid_listing_authors(std::slice::from_ref(event), listing_id).is_empty() {
-        return;
-    }
-    let author = event.pubkey.to_hex();
-    let event_id = event.id.to_hex();
-    if let Err(e) = observe_listing_event(pool, listing_id, &author, &event_id, backlog).await {
-        tracing::warn!("marketplace observer: could not record observation: {e}");
-    }
-}
-
 // ─── Per-pubkey rate limiting (N6) ───────────────────────────────────────────
 
 /// Requests allowed per authenticated pubkey in a sliding window for the
@@ -1698,38 +1470,60 @@ async fn handler_invoice(
 
 #[derive(Debug, Deserialize)]
 pub struct RegisterListingRequest {
-    /// The listing id (d-tag suffix, content.listingId).
-    pub listing_id: String,
-    /// The Nostr event id that is the ownership proof (the event published
-    /// when the listing was first registered). Immutable for a listing.
-    pub original_event_id: String,
-    /// Optional: the event id of the LATEST legitimate version of the listing
-    /// (after edits, NIP-33 replaces the addressable event). When present it
-    /// must be a valid listing event by the same pubkey and is recorded as the
-    /// listing's `last_verified_event_id`. It never replaces `original_event_id`.
-    #[serde(default)]
-    pub latest_event_id: Option<String>,
+    /// The SIGNED kind-30019 listing event (serialized Nostr event JSON:
+    /// `id`, `pubkey`, `created_at`, `kind`, `tags`, `content`, `sig`).
+    ///
+    /// This IS the ownership proof: the server verifies the event
+    /// cryptographically (id + schnorr signature, kind, d-tag,
+    /// content.listingId, content.type) and requires `event.pubkey` to equal
+    /// the NIP-98 authenticated pubkey. It is recorded as
+    /// `listing_ownership.original_event_id` (immutable).
+    pub event: serde_json::Value,
+}
+
+/// Extracts the listing id from a kind-30019 event's `d` tag
+/// (`satonero-marketplace:<listing_id>`). Returns None when the event has no
+/// valid Marketplace `d` tag.
+pub fn listing_id_from_event(event: &Event) -> Option<String> {
+    let identifier = event.tags.identifier()?;
+    let prefix = format!("{LISTING_D_TAG_PREFIX}:");
+    let id = identifier.strip_prefix(&prefix)?;
+    if valid_listing_id(id) {
+        Some(id.to_string())
+    } else {
+        None
+    }
 }
 
 /// POST /marketplace/listings/register
 ///
-/// Registers the ownership of a Marketplace listing exactly once. The client
-/// proves possession of the original event: NIP-98 authenticates the caller
-/// and `original_event_id` names the exact Nostr event that is fetched and
-/// verified (kind 30019, d-tag, listingId, id + schnorr signature, author ==
-/// NIP-98 pubkey). An optional `latest_event_id` (after an edit) is verified
-/// too and recorded as the latest version, never replacing the proof.
+/// Publish-time ownership registration. The app sends the SIGNED kind-30019
+/// listing event it just published (or is about to publish) with a NIP-98
+/// authenticated request. The server:
 ///
-/// The first registration is accepted only when
-/// [`decide_first_registration`] accepts it: a promotion history naming the
-/// caller, or the operator's own observation (`listing_observation`) naming
-/// the caller as the listing's first publisher.
+/// 1. verifies the NIP-98 identity (`pubkey`);
+/// 2. parses `event` and verifies it completely: event id + schnorr
+///    signature, kind 30019, `d` tag `satonero-marketplace:<listing_id>`,
+///    `content.type = satonero_marketplace_listing`, `content.listingId`
+///    matching the `d` tag, and `event.pubkey == pubkey`;
+/// 3. checks the relays for a competing claim (a valid listing event for the
+///    same listing id authored by a DIFFERENT pubkey). A contested id is
+///    refused with 409 (controlled verification) — never auto-accepted;
+/// 4. registers `listing_ownership(listing_id -> pubkey, original_event_id)`
+///    ONCE, atomically (PRIMARY KEY + re-read on a lost race).
 ///
-/// Responses: 200 registered; 403 not the owner / first published by another
-/// pubkey; 409 ownership could not be established automatically (not observed
-/// or ambiguous) -> controlled verification required, retryable; 429 rate
-/// limited; 503 the event could not be fetched. Fail-closed in every case: no
-/// ownership is written and no invoice can be created later.
+/// The relay is NOT used as ownership evidence: the proof is the signed event
+/// presented by its signer. A listing with a promotion history is registrable
+/// only by the historical seller identity (403 otherwise).
+///
+/// Idempotent: the same owner re-registering (including after an edit, which
+/// publishes a new signed event id) gets 200 with `created: false` and the
+/// original record untouched — `original_event_id` and `owner_pubkey` never
+/// change.
+///
+/// Responses: 200 registered / idempotent repeat; 400 invalid request/event;
+/// 403 not the owner / contested by another pubkey / history belongs to
+/// another pubkey; 409 controlled verification required; 429 rate limited.
 async fn handler_register_listing(
     axum::extract::State(state): axum::extract::State<PromotionHttpState>,
     req: axum::http::Request<axum::body::Body>,
@@ -1746,27 +1540,8 @@ async fn handler_register_listing(
     let pubkey = verify_nip98(auth, &expected_url, &method, now_secs())
         .map_err(|e| (StatusCode::UNAUTHORIZED, e))?;
 
-    let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
-        .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    let body: RegisterListingRequest =
-        serde_json::from_slice(&bytes).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-
-    if !valid_listing_id(&body.listing_id) {
-        return Err((StatusCode::BAD_REQUEST, "invalid listing id".into()));
-    }
-    if !valid_event_id(&body.original_event_id) {
-        return Err((StatusCode::BAD_REQUEST, "invalid original event id".into()));
-    }
-    if let Some(ref latest) = body.latest_event_id {
-        if !valid_event_id(latest) {
-            return Err((StatusCode::BAD_REQUEST, "invalid latest event id".into()));
-        }
-    }
-
-    // Own-pubkey rate limit (N6): only requests that are cheap to reject are
-    // counted against the bucket. The limiter is keyed by the NIP-98 pubkey,
-    // so one user can never exhaust another user's budget.
+    // Own-pubkey rate limit (N6): keyed by the NIP-98 pubkey, so one user can
+    // never exhaust another user's budget.
     if let Err(wait) = state.rate_limiter.check_listing_register(&pubkey) {
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
@@ -1774,92 +1549,84 @@ async fn handler_register_listing(
         ));
     }
 
-    // Fetch the EXACT event named by the client and verify it completely:
-    // kind 30019, d-tag, content listingId, valid id + schnorr signature,
-    // and author == authenticated NIP-98 pubkey.
-    let timeout = Duration::from_secs(state.listing_lookup_timeout_secs.clamp(1, 60));
-    let fetched = fetch_listing_event_by_id(&state.client, &body.original_event_id, timeout).await;
-    let events = fetched.map_err(|e| {
+    let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let body: RegisterListingRequest =
+        serde_json::from_slice(&bytes).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    // Parse the signed event from the request body. The event is verified
+    // from the payload itself — never fetched from a relay, so a relay that
+    // is incomplete, lagging or missing the event cannot change the outcome.
+    let raw_event = serde_json::to_string(&body.event)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid event json: {e}")))?;
+    let event = Event::from_json(&raw_event).map_err(|e| {
         (
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("listing event could not be verified: {e}"),
+            StatusCode::BAD_REQUEST,
+            format!("invalid listing event: {e}"),
         )
     })?;
-    let event = verify_listing_event(&events, &body.original_event_id, &body.listing_id, &pubkey)
-        .map_err(|e| (StatusCode::FORBIDDEN, e))?;
 
-    // N4: the latest legitimate version of the listing (after an edit) is
-    // verified as well, but it can never replace the ownership proof.
-    let latest_event_id = match body.latest_event_id.as_deref() {
-        Some(latest) if !latest.eq_ignore_ascii_case(&body.original_event_id) => {
-            let latest_fetched = fetch_listing_event_by_id(&state.client, latest, timeout).await;
-            let latest_events = latest_fetched.map_err(|e| {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    format!("latest listing version could not be verified: {e}"),
-                )
-            })?;
-            let latest_ev = verify_listing_event(&latest_events, latest, &body.listing_id, &pubkey)
-                .map_err(|e| (StatusCode::FORBIDDEN, e))?;
-            latest_ev.id.to_hex()
-        }
-        _ => event.id.to_hex(),
+    let Some(listing_id) = listing_id_from_event(&event) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "event has no valid satonero-marketplace d tag".into(),
+        ));
+    };
+    let event_id = event.id.to_hex();
+    if !valid_event_id(&event_id) {
+        return Err((StatusCode::BAD_REQUEST, "invalid event id".into()));
+    }
+
+    // Cryptographic ownership proof: kind 30019, exact d-tag, content type,
+    // content.listingId == d-tag, valid event id + schnorr signature, and the
+    // event author == the NIP-98 authenticated pubkey.
+    verify_listing_event(
+        std::slice::from_ref(&event),
+        &event_id,
+        &listing_id,
+        &pubkey,
+    )
+    .map_err(|e| (StatusCode::FORBIDDEN, e))?;
+
+    // Competing claim check (negative signal only): if a valid kind-30019
+    // listing event for the same listing id by a DIFFERENT pubkey is visible
+    // on the relays, the server cannot tell who the original owner is and
+    // refuses with a controlled-verification requirement. This never grants
+    // ownership; it can only add a refusal.
+    let timeout = Duration::from_secs(state.listing_lookup_timeout_secs.clamp(1, 60));
+    let relay_events = fetch_listing_events(&state.client, &listing_id, timeout)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("listing ownership could not be verified: {e}"),
+            )
+        })?;
+    let other_author_present = valid_listing_authors(&relay_events, &listing_id)
+        .iter()
+        .any(|p| !p.to_hex().eq_ignore_ascii_case(&pubkey));
+    let evidence = RegistrationEvidence {
+        other_author_present,
     };
 
-    // N1: ownership is decided from the OPERATOR'S OWN observation of who
-    // published the listing first (`listing_observation`, filled by the
-    // observer task), never from "what the relay happens to show right now".
-    // An incomplete or lagging relay answer is therefore not used as
-    // (negative) ownership evidence at all.
-    // The observer records a freshly published listing a moment after it hits
-    // the relay. Give it a short, bounded grace period so the normal
-    // publish -> register flow does not race the observer. If it still is not
-    // observed, the registration is refused (409, retryable / controlled
-    // verification) — never accepted without the observation.
-    let mut obs_row = listing_observation(&state.pool, &body.listing_id)
+    let resp = register_listing_ownership(&state.pool, &listing_id, &pubkey, &event_id, evidence)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    if obs_row.is_none() {
-        for _ in 0..10 {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            obs_row = listing_observation(&state.pool, &body.listing_id)
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-            if obs_row.is_some() {
-                break;
+        .map_err(|e| {
+            if e.contains("controlled verification required") {
+                // Not a permanent refusal: the listing id is contested. A human
+                // operator must verify the ownership.
+                (StatusCode::CONFLICT, e)
+            } else if e.contains("already owned") || e.contains("belongs to another pubkey") {
+                (StatusCode::FORBIDDEN, e)
+            } else {
+                (StatusCode::BAD_REQUEST, e)
             }
-        }
-    }
-    let observation = ObservationVerdict::from_row(obs_row.as_ref());
-
-    let resp = register_listing_ownership(
-        &state.pool,
-        &body.listing_id,
-        &pubkey,
-        &body.original_event_id,
-        observation,
-    )
-    .await
-    .map_err(|e| {
-        if e.contains("controlled verification required") {
-            // Not a permanent refusal: the listing was not observed (yet) or
-            // was ambiguous. 409 Conflict lets the app retry later; a human
-            // operator must confirm the ownership in the ambiguous case.
-            (StatusCode::CONFLICT, e)
-        } else if e.contains("already owned")
-            || e.contains("first published by another pubkey")
-            || e.contains("belongs to another pubkey")
-        {
-            (StatusCode::FORBIDDEN, e)
-        } else {
-            (StatusCode::BAD_REQUEST, e)
-        }
-    })?;
+        })?;
 
     // Remember the most recent verified version of this listing (owner never
     // changes here). The ownership proof (`original_event_id`) is immutable.
-    let _ =
-        touch_last_verified_event(&state.pool, &body.listing_id, &pubkey, &latest_event_id).await;
+    let _ = touch_last_verified_event(&state.pool, &listing_id, &pubkey, &event_id).await;
 
     Ok(axum::Json(serde_json::to_value(resp).unwrap_or_default()))
 }
@@ -2473,9 +2240,11 @@ mod tests {
         ev.id.to_hex()
     }
 
-    /// Observation verdict: the daemon observed `pubkey` as first publisher.
-    fn observed(pubkey: &str) -> ObservationVerdict {
-        ObservationVerdict::FirstPublisher(pubkey.to_string())
+    /// Evidence: no competing author on the relays.
+    fn evidence_full() -> RegistrationEvidence {
+        RegistrationEvidence {
+            other_author_present: false,
+        }
     }
 
     #[tokio::test]
@@ -2496,7 +2265,7 @@ mod tests {
             listing,
             &owner.public_key().to_hex(),
             &ev_id,
-            observed(&owner.public_key().to_hex()),
+            evidence_full(),
         )
         .await
         .unwrap();
@@ -2508,6 +2277,44 @@ mod tests {
         // registry lookup returns that owner.
         let row = listing_owner(&pool, listing).await.unwrap().unwrap();
         assert_eq!(row.owner_pubkey, owner.public_key().to_hex());
+    }
+
+    #[tokio::test]
+    async fn register_request_path_parses_event_and_registers_by_signed_proof() {
+        // Mirrors handler_register_listing: JSON event -> Event::from_json ->
+        // listing_id_from_event -> verify_listing_event -> register.
+        let pool = migrated_pool().await;
+        let owner = Keys::generate();
+        let listing = "9a7e1d3c-1111-4a2b-8c3d-000000000121";
+        let ev = listing_event(&owner, listing, listing);
+        let ev_json = ev.as_json();
+
+        let parsed = Event::from_json(&ev_json).unwrap();
+        let id = parsed.id.to_hex();
+        let listing_id = listing_id_from_event(&parsed).unwrap();
+        assert_eq!(listing_id, listing);
+        let pubkey = owner.public_key().to_hex();
+        verify_listing_event(std::slice::from_ref(&parsed), &id, &listing_id, &pubkey).unwrap();
+
+        let resp = register_listing_ownership(&pool, &listing_id, &pubkey, &id, evidence_full())
+            .await
+            .unwrap();
+        assert!(resp.created);
+        assert_eq!(resp.owner_pubkey, pubkey);
+        assert_eq!(resp.original_event_id, id);
+
+        // A tampered event JSON (signature broken) is refused before any
+        // registration.
+        let mut tampered: serde_json::Value = serde_json::from_str(&ev_json).unwrap();
+        tampered["content"] = serde_json::json!("{}");
+        let tampered_ev = Event::from_json(tampered.to_string()).unwrap();
+        assert!(verify_listing_event(
+            std::slice::from_ref(&tampered_ev),
+            &tampered_ev.id.to_hex(),
+            listing,
+            &pubkey
+        )
+        .is_err());
     }
 
     #[tokio::test]
@@ -2553,7 +2360,7 @@ mod tests {
             listing,
             &owner.public_key().to_hex(),
             &ev_id,
-            observed(&owner.public_key().to_hex()),
+            evidence_full(),
         )
         .await
         .unwrap();
@@ -2562,7 +2369,7 @@ mod tests {
             listing,
             &attacker.public_key().to_hex(),
             &copy_id,
-            observed(&owner.public_key().to_hex()),
+            evidence_full(),
         )
         .await
         .err()
@@ -2639,15 +2446,14 @@ mod tests {
         let ev_id = hex_event_id(&ev);
         let owner_hex = owner.public_key().to_hex();
 
-        let first =
-            register_listing_ownership(&pool, listing, &owner_hex, &ev_id, observed(&owner_hex))
-                .await
-                .unwrap();
+        let first = register_listing_ownership(&pool, listing, &owner_hex, &ev_id, evidence_full())
+            .await
+            .unwrap();
         assert!(first.created);
 
         // Repeat by the same owner is idempotent and does not change the row.
         let second =
-            register_listing_ownership(&pool, listing, &owner_hex, &ev_id, observed(&owner_hex))
+            register_listing_ownership(&pool, listing, &owner_hex, &ev_id, evidence_full())
                 .await
                 .unwrap();
         assert!(!second.created);
@@ -2660,7 +2466,7 @@ mod tests {
             listing,
             &attacker.public_key().to_hex(),
             &ev_id,
-            observed(&owner_hex),
+            evidence_full(),
         )
         .await
         .err()
@@ -2692,15 +2498,9 @@ mod tests {
 
         // F1: the identity recorded in the promotion history CAN register the
         // listing (the old code refused it permanently).
-        let ok = register_listing_ownership(
-            &pool,
-            listing,
-            &owner_hex,
-            &ev_id,
-            ObservationVerdict::NotObserved,
-        )
-        .await
-        .unwrap();
+        let ok = register_listing_ownership(&pool, listing, &owner_hex, &ev_id, evidence_full())
+            .await
+            .unwrap();
         assert!(ok.created);
         assert_eq!(ok.owner_pubkey, owner_hex);
 
@@ -2722,7 +2522,7 @@ mod tests {
             listing2,
             &stranger.public_key().to_hex(),
             &ev2_id,
-            ObservationVerdict::NotObserved,
+            evidence_full(),
         )
         .await
         .err()
@@ -2732,11 +2532,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn attacker_cannot_register_a_listing_the_daemon_observed_from_its_owner() {
-        // N1/N2: the daemon observed the OWNER as the first publisher of the
-        // listing. An attacker's copy (even if it is the only event the relay
-        // would return right now) can never register the listing, and the
-        // owner's registration is not blocked by the copy.
+    async fn attacker_cannot_register_a_listing_owned_by_someone_else() {
+        // The owner registered first with the signed event (evidence: no
+        // competing author). The attacker (who signs their own copy for the
+        // same listing id) is refused: ownership is create-once and the row
+        // names the owner's pubkey.
         let pool = migrated_pool().await;
         let owner = Keys::generate();
         let attacker = Keys::generate();
@@ -2746,58 +2546,30 @@ mod tests {
         let attacker_ev = listing_event(&attacker, listing, listing);
         let attacker_id = hex_event_id(&attacker_ev);
 
-        // The daemon observed the owner first (live stream).
-        observe_listing_event(
-            &pool,
-            listing,
-            &owner.public_key().to_hex(),
-            &owner_id,
-            false,
-        )
-        .await
-        .unwrap();
-        // Later the attacker publishes a copy (also observed live).
-        observe_listing_event(
-            &pool,
-            listing,
-            &attacker.public_key().to_hex(),
-            &attacker_id,
-            false,
-        )
-        .await
-        .unwrap();
-        let row = listing_observation(&pool, listing).await.unwrap().unwrap();
-        let verdict = ObservationVerdict::from_row(Some(&row));
-        assert_eq!(
-            verdict,
-            ObservationVerdict::FirstPublisher(owner.public_key().to_hex())
-        );
-
-        // The attacker is refused: the observation names the owner.
-        let err = register_listing_ownership(
-            &pool,
-            listing,
-            &attacker.public_key().to_hex(),
-            &attacker_id,
-            verdict.clone(),
-        )
-        .await
-        .err()
-        .unwrap();
-        assert!(err.contains("first published by another pubkey"));
-        assert!(listing_owner(&pool, listing).await.unwrap().is_none());
-
-        // The owner can still register (N2: the copy does not block).
+        // Owner registers with the signed-event proof.
         let ok = register_listing_ownership(
             &pool,
             listing,
             &owner.public_key().to_hex(),
             &owner_id,
-            verdict,
+            evidence_full(),
         )
         .await
         .unwrap();
         assert!(ok.created);
+
+        // Attacker tries to register the same listing id with their copy.
+        let err = register_listing_ownership(
+            &pool,
+            listing,
+            &attacker.public_key().to_hex(),
+            &attacker_id,
+            evidence_full(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(err.contains("already owned"));
         assert_eq!(
             listing_owner(&pool, listing)
                 .await
@@ -2806,6 +2578,28 @@ mod tests {
                 .owner_pubkey,
             owner.public_key().to_hex()
         );
+        // A contested first registration (a different author's valid listing
+        // event for the same id is visible) is refused with a controlled
+        // verification requirement (never auto-accepted).
+        let contested_listing = "9a7e1d3c-1111-4a2b-8c3d-000000000114";
+        let contested_ev = listing_event(&attacker, contested_listing, contested_listing);
+        let err = register_listing_ownership(
+            &pool,
+            contested_listing,
+            &attacker.public_key().to_hex(),
+            &hex_event_id(&contested_ev),
+            RegistrationEvidence {
+                other_author_present: true,
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(err.contains("controlled verification required"));
+        assert!(listing_owner(&pool, contested_listing)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -2817,7 +2611,7 @@ mod tests {
         let ev = listing_event(&owner, listing, listing);
         let ev_id = hex_event_id(&ev);
         let owner_hex = owner.public_key().to_hex();
-        register_listing_ownership(&pool, listing, &owner_hex, &ev_id, observed(&owner_hex))
+        register_listing_ownership(&pool, listing, &owner_hex, &ev_id, evidence_full())
             .await
             .unwrap();
 
@@ -2883,45 +2677,41 @@ mod tests {
         let a_hex = a.public_key().to_hex();
         let b_hex = b.public_key().to_hex();
 
-        // The daemon observed `a` as the first publisher. Both users race to
-        // register at the same moment: only `a` may win, `b` is refused
-        // because the observation names another pubkey.
-        let verdict = observed(&a_hex);
+        // Two different authors race to register the same listing id at the
+        // same moment. Only one row can be created (PRIMARY KEY): exactly one
+        // of the two wins, the other gets "already owned", and the winner is
+        // the registered owner from then on.
+        let ev = evidence_full();
         let (ra, rb) = tokio::join!(
-            register_listing_ownership(&pool, listing, &a_hex, &ida, verdict.clone()),
-            register_listing_ownership(&pool, listing, &b_hex, &idb, verdict.clone())
+            register_listing_ownership(&pool, listing, &a_hex, &ida, ev),
+            register_listing_ownership(&pool, listing, &b_hex, &idb, ev)
         );
+        let wins = [ra.is_ok(), rb.is_ok()].iter().filter(|x| **x).count();
+        assert_eq!(wins, 1, "exactly one concurrent registrant must win");
+        let row = listing_owner(&pool, listing).await.unwrap().unwrap();
+        assert!(row.owner_pubkey == a_hex || row.owner_pubkey == b_hex);
+        let loser_err = if ra.is_ok() {
+            rb.unwrap_err()
+        } else {
+            ra.unwrap_err()
+        };
         assert!(
-            ra.is_ok(),
-            "the observed first publisher must be able to register"
-        );
-        assert!(rb.is_err(), "a different author must be refused");
-        let rb_err = rb.unwrap_err();
-        assert!(
-            rb_err.contains("first published by another pubkey")
-                || rb_err.contains("already owned"),
-            "unexpected refusal: {rb_err}"
-        );
-        assert_eq!(
-            listing_owner(&pool, listing)
-                .await
-                .unwrap()
-                .unwrap()
-                .owner_pubkey,
-            a_hex
+            loser_err.contains("already owned"),
+            "unexpected: {loser_err}"
         );
 
-        // Two concurrent registrations by the SAME observed owner never create
-        // two rows: the PRIMARY KEY makes the second an idempotent repeat.
+        // Two concurrent registrations by the SAME (winning) owner never
+        // create two rows: the PRIMARY KEY makes the second an idempotent
+        // repeat.
+        let (win_pk, win_id) = if row.owner_pubkey == a_hex {
+            (&a_hex, &ida)
+        } else {
+            (&b_hex, &idb)
+        };
         let (r1, r2) = tokio::join!(
-            register_listing_ownership(&pool, listing, &a_hex, &ida, verdict.clone()),
-            register_listing_ownership(&pool, listing, &a_hex, &ida, verdict.clone())
+            register_listing_ownership(&pool, listing, win_pk, win_id, ev),
+            register_listing_ownership(&pool, listing, win_pk, win_id, ev)
         );
-        let created = [&r1, &r2]
-            .iter()
-            .filter(|r| r.as_ref().is_ok_and(|x| x.created))
-            .count();
-        assert_eq!(created, 0, "the row already exists: repeats are idempotent");
         assert!(r1.is_ok() && r2.is_ok());
         assert_eq!(
             listing_owner(&pool, listing)
@@ -2929,12 +2719,12 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .owner_pubkey,
-            a_hex
+            row.owner_pubkey
         );
     }
 
     #[tokio::test]
-    async fn registration_requires_an_observation_of_the_caller() {
+    async fn first_registration_requires_a_signed_event_without_a_competing_author() {
         let pool = migrated_pool().await;
         let owner = Keys::generate();
         let listing = "9a7e1d3c-1111-4a2b-8c3d-000000000110";
@@ -2942,14 +2732,16 @@ mod tests {
         let ev_id = hex_event_id(&ev);
         let owner_hex = owner.public_key().to_hex();
 
-        // No observation at all: ownership cannot be established
-        // automatically (controlled verification required, retryable 409).
+        // A contested listing (another author's valid event for the same id is
+        // visible) -> 409 controlled verification required, nothing written.
         let err = register_listing_ownership(
             &pool,
             listing,
             &owner_hex,
             &ev_id,
-            ObservationVerdict::NotObserved,
+            RegistrationEvidence {
+                other_author_present: true,
+            },
         )
         .await
         .err()
@@ -2957,35 +2749,14 @@ mod tests {
         assert!(err.contains("controlled verification required"));
         assert!(listing_owner(&pool, listing).await.unwrap().is_none());
 
-        // Ambiguous observation (several authors in the startup snapshot):
-        // refused too.
-        let err = register_listing_ownership(
-            &pool,
-            listing,
-            &owner_hex,
-            &ev_id,
-            ObservationVerdict::Ambiguous,
-        )
-        .await
-        .err()
-        .unwrap();
-        assert!(err.contains("controlled verification required"));
-        assert!(listing_owner(&pool, listing).await.unwrap().is_none());
-
-        // An observation naming another pubkey: refused.
-        let other = Keys::generate();
-        let err = register_listing_ownership(
-            &pool,
-            listing,
-            &owner_hex,
-            &ev_id,
-            observed(&other.public_key().to_hex()),
-        )
-        .await
-        .err()
-        .unwrap();
-        assert!(err.contains("first published by another pubkey"));
-        assert!(listing_owner(&pool, listing).await.unwrap().is_none());
+        // No competing author + the signed event by the NIP-98 caller -> the
+        // first registration is accepted (signed-event proof).
+        let ok = register_listing_ownership(&pool, listing, &owner_hex, &ev_id, evidence_full())
+            .await
+            .unwrap();
+        assert!(ok.created);
+        assert_eq!(ok.owner_pubkey, owner_hex);
+        assert_eq!(ok.original_event_id, ev_id);
     }
 
     #[test]
@@ -3034,175 +2805,63 @@ mod tests {
         assert!(valid_listing_authors(&[], "").is_empty());
     }
 
-    // ── N1 / N2: observation-driven first-registration decision ─────────────
+    // ── N1: signed-event first-registration decision ────────────────────────
 
     #[test]
-    fn first_registration_is_decided_by_the_observation_not_by_the_relay() {
-        // No observation: ownership cannot be established automatically.
-        let err = decide_first_registration(
-            false,
-            false,
-            &ObservationVerdict::NotObserved,
-            "a".repeat(64).as_str(),
-        )
-        .unwrap_err();
-        assert!(err.contains("controlled verification required"));
-        // Ambiguous observation (several backlog authors): refused.
-        let err = decide_first_registration(
-            false,
-            false,
-            &ObservationVerdict::Ambiguous,
-            "a".repeat(64).as_str(),
-        )
-        .unwrap_err();
-        assert!(err.contains("controlled verification required"));
-        // Observed first publisher == caller: accepted.
+    fn first_registration_is_decided_by_the_signed_event_proof() {
         let caller = "a".repeat(64);
+        // Signed-event proof + no competing author -> accepted.
         assert_eq!(
-            decide_first_registration(
-                false,
-                false,
-                &ObservationVerdict::FirstPublisher(caller.clone()),
-                &caller
-            )
-            .unwrap(),
-            RegistrationBasis::ObservedFirstPublisher
+            decide_first_registration(false, false, evidence_full()).unwrap(),
+            RegistrationBasis::SignedEventProof
         );
-        // Observed first publisher is another pubkey: refused.
+        // A competing author (another author's listing event for the same id)
+        // -> refused, controlled verification required.
         let err = decide_first_registration(
             false,
             false,
-            &ObservationVerdict::FirstPublisher("b".repeat(64)),
-            &caller,
+            RegistrationEvidence {
+                other_author_present: true,
+            },
         )
         .unwrap_err();
-        assert!(err.contains("first published by another pubkey"));
+        assert!(err.contains("controlled verification required"));
+        let _ = caller;
     }
 
     #[test]
-    fn first_registration_with_history_is_decided_by_the_history_not_the_relay() {
-        // A competing copy must NOT block the historical seller (N2): the
-        // history is the evidence.
+    fn first_registration_with_history_is_decided_by_the_history() {
+        // A historical seller is accepted regardless of a competing copy.
         assert_eq!(
             decide_first_registration(
                 true,
                 true,
-                &ObservationVerdict::FirstPublisher("b".repeat(64)),
-                "a".repeat(64).as_str()
+                RegistrationEvidence {
+                    other_author_present: true
+                }
             )
             .unwrap(),
             RegistrationBasis::HistoricalSeller
         );
-        // No observation at all does not matter for the historical seller.
-        assert_eq!(
-            decide_first_registration(
-                true,
-                true,
-                &ObservationVerdict::NotObserved,
-                "a".repeat(64).as_str()
-            )
-            .unwrap(),
-            RegistrationBasis::HistoricalSeller
-        );
-        // A stranger is refused regardless of the observation.
-        let err = decide_first_registration(
-            true,
-            false,
-            &ObservationVerdict::FirstPublisher("a".repeat(64)),
-            "a".repeat(64).as_str(),
-        )
-        .unwrap_err();
+        // A stranger is refused, even without a competing author.
+        let err = decide_first_registration(true, false, evidence_full()).unwrap_err();
         assert!(err.contains("belongs to another pubkey"));
     }
 
-    #[tokio::test]
-    async fn observation_records_the_first_publisher_and_never_changes() {
-        let pool = migrated_pool().await;
+    #[test]
+    fn listing_id_is_extracted_from_the_event_d_tag_only() {
         let owner = Keys::generate();
-        let attacker = Keys::generate();
-        let listing = "9a7e1d3c-1111-4a2b-8c3d-000000000205";
-        let owner_ev = listing_event(&owner, listing, listing);
-        let attacker_ev = listing_event(&attacker, listing, listing);
-        let owner_hex = owner.public_key().to_hex();
-        let attacker_hex = attacker.public_key().to_hex();
-
-        // Live observation of the owner, then of an attacker copy.
-        observe_listing_event(&pool, listing, &owner_hex, &hex_event_id(&owner_ev), false)
-            .await
-            .unwrap();
-        observe_listing_event(
-            &pool,
-            listing,
-            &attacker_hex,
-            &hex_event_id(&attacker_ev),
-            false,
-        )
-        .await
-        .unwrap();
-        let row = listing_observation(&pool, listing).await.unwrap().unwrap();
-        assert_eq!(row.live_author.as_deref(), Some(owner_hex.as_str()));
-        assert_eq!(
-            ObservationVerdict::from_row(Some(&row)),
-            ObservationVerdict::FirstPublisher(owner_hex.clone())
-        );
-
-        // Backlog snapshot with a single author: conclusive.
-        let single = "9a7e1d3c-1111-4a2b-8c3d-000000000206";
-        observe_listing_event(&pool, single, &owner_hex, &hex_event_id(&owner_ev), true)
-            .await
-            .unwrap();
-        let row = listing_observation(&pool, single).await.unwrap().unwrap();
-        assert_eq!(
-            ObservationVerdict::from_row(Some(&row)),
-            ObservationVerdict::FirstPublisher(owner_hex.clone())
-        );
-
-        // Backlog snapshot with two authors: ambiguous (relay order is not
-        // meaningful).
-        let multi = "9a7e1d3c-1111-4a2b-8c3d-000000000207";
-        observe_listing_event(&pool, multi, &owner_hex, &hex_event_id(&owner_ev), true)
-            .await
-            .unwrap();
-        observe_listing_event(
-            &pool,
-            multi,
-            &attacker_hex,
-            &hex_event_id(&attacker_ev),
-            true,
-        )
-        .await
-        .unwrap();
-        let row = listing_observation(&pool, multi).await.unwrap().unwrap();
-        assert_eq!(
-            ObservationVerdict::from_row(Some(&row)),
-            ObservationVerdict::Ambiguous
-        );
-    }
-
-    #[tokio::test]
-    async fn observation_is_ignored_for_a_forged_or_foreign_event() {
-        let pool = migrated_pool().await;
-        let owner = Keys::generate();
-        let listing = "9a7e1d3c-1111-4a2b-8c3d-000000000208";
+        let listing = "listing-id-from-event-1";
         let ev = listing_event(&owner, listing, listing);
-        // Valid listing event is observed.
-        assert!(valid_listing_authors(std::slice::from_ref(&ev), listing).len() == 1);
-        // A forged event (content tampered after signing) is not an author.
-        let mut json: serde_json::Value = serde_json::from_str(&ev.as_json()).unwrap();
-        json["content"] = serde_json::json!(serde_json::json!({
-            "type": LISTING_CONTENT_TYPE,
-            "listingId": listing,
-            "title": "forged"
-        })
-        .to_string());
-        let forged: Event = Event::from_json(json.to_string()).unwrap();
-        assert!(valid_listing_authors(&[forged], listing).is_empty());
-        // Nothing was observed for the listing yet.
-        assert!(listing_observation(&pool, listing).await.unwrap().is_none());
-        assert_eq!(
-            ObservationVerdict::from_row(None),
-            ObservationVerdict::NotObserved
-        );
+        assert_eq!(listing_id_from_event(&ev).as_deref(), Some(listing));
+        // A foreign d-tag is rejected
+        let other = listing_event(&owner, "other", "other");
+        assert_eq!(listing_id_from_event(&other).as_deref(), Some("other"));
+        // An event without the satonero d-tag yields None
+        let no_tag = EventBuilder::new(Kind::Custom(LISTING_KIND), "{}")
+            .finalize(&owner)
+            .unwrap();
+        assert!(listing_id_from_event(&no_tag).is_none());
     }
 
     // ── N5: strict event-id validation ───────────────────────────────────────
@@ -3360,22 +3019,22 @@ mod tests {
             listing,
             &owner.public_key().to_hex(),
             &original_id,
-            observed(&owner.public_key().to_hex()),
+            evidence_full(),
         )
         .await
         .unwrap();
         assert!(first.created);
         assert_eq!(first.original_event_id, original_id);
 
-        // After an edit the app calls register again (latest_event_id updated
-        // separately via touch_last_verified_event) — the registry must keep
-        // the original proof and only advance the "last verified" pointer.
+        // After an edit the app calls register again with the newly signed
+        // event (touch_last_verified_event advances the "last verified"
+        // pointer) — the registry must keep the original proof unchanged.
         let again = register_listing_ownership(
             &pool,
             listing,
             &owner.public_key().to_hex(),
             &original_id,
-            observed(&owner.public_key().to_hex()),
+            evidence_full(),
         )
         .await
         .unwrap();

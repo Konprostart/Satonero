@@ -579,9 +579,6 @@ async fn start_marketplace_promotions(ctx: &AppContext, client: &Client, keys: &
         keys.clone(),
         cfg.reconcile_interval_seconds,
     );
-    // Server-side observation of listing events: the operator's own record of
-    // who published a listing first (used by the ownership registration).
-    marketplace_promotions::spawn_listing_observer(ctx.pool_arc(), client.clone());
 }
 
 /// Install the protocol-v2 anti-spam gate and warm its active-trade-pubkey
