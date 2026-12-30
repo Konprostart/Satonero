@@ -426,25 +426,19 @@ pub async fn fetch_listing_events(
     }
 }
 
-/// Independently verifies that `listing_id` is a real Marketplace listing
-/// (kind 30019) authored by `signer_pubkey`.
+/// Collects the authors of all valid Marketplace listing events for
+/// `listing_id` in `events`.
 ///
-/// Every candidate event is fully verified (event id + schnorr signature).
-/// Events whose kind, `d` tag or content `type`/`listingId` do not match the
-/// requested id are ignored (forged or unrelated events cannot prove
-/// ownership). Valid listings for the same id from two different authors are
-/// treated as a conflict and rejected — a copy of someone else's listing id
-/// can never be promoted by the copier.
-pub fn verify_listing_ownership(
-    events: &[Event],
-    listing_id: &str,
-    signer_pubkey: &str,
-) -> Result<(), String> {
+/// A listing event counts only when it is a kind-30019 event with the exact
+/// `d` tag, `content.type = satonero_marketplace_listing`, a matching
+/// `content.listingId`, and a valid event id + schnorr signature. Forged or
+/// unrelated events are ignored.
+pub fn valid_listing_authors(events: &[Event], listing_id: &str) -> Vec<PublicKey> {
+    let mut owners: Vec<PublicKey> = Vec::new();
     if !valid_listing_id(listing_id) {
-        return Err("invalid listing id".into());
+        return owners;
     }
     let expected_d = listing_d_tag(listing_id);
-    let mut owners: Vec<PublicKey> = Vec::new();
     for ev in events {
         if ev.kind.as_u16() != LISTING_KIND {
             continue;
@@ -468,14 +462,34 @@ pub fn verify_listing_ownership(
         }
         owners.push(ev.pubkey);
     }
+    owners
+}
+
+/// Verifies that `signer_pubkey` (the REGISTERED owner, looked up from
+/// `listing_ownership` by the caller) still has a valid Marketplace listing
+/// event for `listing_id` on the relays.
+///
+/// IMPORTANT: only the owner's own event is decisive. A valid kind-30019
+/// event for the same `listing_id` published by a *different* author (a copy)
+/// is IGNORED — it can never block the registered owner's promotion and it
+/// can never prove ownership itself. Ownership comes from the registry, not
+/// from this function.
+pub fn verify_listing_ownership(
+    events: &[Event],
+    listing_id: &str,
+    signer_pubkey: &str,
+) -> Result<(), String> {
+    if !valid_listing_id(listing_id) {
+        return Err("invalid listing id".into());
+    }
+    let owners = valid_listing_authors(events, listing_id);
     if owners.is_empty() {
         return Err("listing not found on relays".into());
     }
-    let first = owners[0];
-    if owners.iter().any(|p| *p != first) {
-        return Err("conflicting listing events from different authors".into());
-    }
-    if !first.to_hex().eq_ignore_ascii_case(signer_pubkey) {
+    if !owners
+        .iter()
+        .any(|p| p.to_hex().eq_ignore_ascii_case(signer_pubkey))
+    {
         return Err("authenticated user is not the owner of this listing".into());
     }
     Ok(())
@@ -603,13 +617,22 @@ pub struct RegisterListingResponse {
 /// * Ownership is create-once: a repeat by the same owner is idempotent; a
 ///   different owner is refused (403 at the handler). `owner_pubkey` is never
 ///   updated once written.
-/// * A listing already holding a promotion record from before the registry
-///   existed is refused rather than silently re-owned.
+/// * A listing that is ALSO claimed on the relays by a *different* author
+///   (`other_author_present`, computed from verified kind-30019 events) is
+///   refused: the server cannot tell which claimant is the original owner, so
+///   it refuses to pick one. This is what stops an attacker from registering
+///   someone else's existing listing merely by publishing a copy first.
+/// * Legacy listings (published before the registry existed) are registrable
+///   ONLY by an identity already recorded in `listing_promotions.seller_pubkey`
+///   for this listing (a NIP-98-verified identity that previously paid for a
+///   promotion of exactly this listing). A historical row is never taken as
+///   automatic ownership: the caller must still prove the event.
 pub async fn register_listing_ownership(
     pool: &Pool<Sqlite>,
     listing_id: &str,
     owner_pubkey: &str,
     original_event_id: &str,
+    other_author_present: bool,
 ) -> Result<RegisterListingResponse, String> {
     if !valid_listing_id(listing_id) {
         return Err("invalid listing id".into());
@@ -634,19 +657,37 @@ pub async fn register_listing_ownership(
         return decide_existing(row, listing_id, owner_pubkey);
     }
 
-    // A pre-registry promotion record must not become an ownership proof on
-    // its own: those rows were written before the registry existed.
-    let legacy: Option<i64> =
+    // A different author's valid listing event for the same listing id is a
+    // competing claim on the relays. With no registry row the server cannot
+    // tell which claimant is the original owner, so it refuses rather than
+    // letting whoever registers first take the listing (F3).
+    if other_author_present {
+        return Err("listing is claimed by another author on the relays".into());
+    }
+
+    // Legacy listings: a pre-registry promotion history is NOT ownership by
+    // itself, but it names the identities that previously paid for a promotion
+    // of exactly this listing. Only one of those identities may register the
+    // listing (it must still prove the event, which the caller has done).
+    let has_history: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM listing_promotions WHERE listing_id = ?")
             .bind(listing_id)
             .fetch_one(pool)
             .await
             .map_err(|e| e.to_string())?;
-    if legacy.unwrap_or(0) > 0 {
-        return Err(
-            "listing has promotion history without a registered owner; manual review required"
-                .into(),
-        );
+    if has_history > 0 {
+        let historical_owner: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM listing_promotions \
+             WHERE listing_id = ? AND lower(seller_pubkey) = lower(?)",
+        )
+        .bind(listing_id)
+        .bind(owner_pubkey)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        if historical_owner == 0 {
+            return Err("listing promotion history belongs to another pubkey".into());
+        }
     }
 
     // Create-once: the PRIMARY KEY on listing_id makes a concurrent second
@@ -1324,15 +1365,34 @@ async fn handler_register_listing(
     let event = verify_listing_event(&events, &body.original_event_id, &body.listing_id, &pubkey)
         .map_err(|e| (StatusCode::FORBIDDEN, e))?;
 
+    // Who else claims this listing id on the relays? A different author's
+    // valid kind-30019 event for the same listing means the server cannot
+    // tell who the original owner was, so registration is refused (F3).
+    // Fail-closed: if the d-tag query fails, no registration succeeds.
+    let all_fetched = fetch_listing_events(&state.client, &body.listing_id, timeout).await;
+    let all_events = all_fetched.map_err(|e| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("listing ownership could not be verified: {e}"),
+        )
+    })?;
+    let other_author_present = valid_listing_authors(&all_events, &body.listing_id)
+        .iter()
+        .any(|p| !p.to_hex().eq_ignore_ascii_case(&pubkey));
+
     let resp = register_listing_ownership(
         &state.pool,
         &body.listing_id,
         &pubkey,
         &body.original_event_id,
+        other_author_present,
     )
     .await
     .map_err(|e| {
-        if e.contains("already owned") {
+        if e.contains("already owned")
+            || e.contains("claimed by another author")
+            || e.contains("belongs to another pubkey")
+        {
             (StatusCode::FORBIDDEN, e)
         } else {
             (StatusCode::BAD_REQUEST, e)
@@ -1786,7 +1846,7 @@ mod tests {
         let listing = "9a7e1d3c-1111-4a2b-8c3d-000000000001";
         let ev = listing_event(&owner, listing, listing);
 
-        // a) legitimate owner
+        // a) legitimate owner's event verifies for the registered owner
         assert!(verify_listing_ownership(
             std::slice::from_ref(&ev),
             listing,
@@ -1794,19 +1854,39 @@ mod tests {
         )
         .is_ok());
 
-        // b) different authenticated user cannot promote someone else's listing
+        // b) a copier's event alone does NOT verify for the registered owner
+        let copy = listing_event(&other, listing, listing);
         assert!(verify_listing_ownership(
-            std::slice::from_ref(&ev),
+            std::slice::from_ref(&copy),
             listing,
-            &other.public_key().to_hex()
+            &owner.public_key().to_hex()
         )
         .is_err());
 
-        // A copy published under another key with the same listing id is a
-        // conflict and is rejected for both parties.
-        let copy = listing_event(&other, listing, listing);
+        // c) F2: a copier's event MUST NOT block the registered owner's valid
+        // event — both orderings (owner first / copier first) must succeed.
         assert!(verify_listing_ownership(
-            &[ev.clone(), copy],
+            &[ev.clone(), copy.clone()],
+            listing,
+            &owner.public_key().to_hex()
+        )
+        .is_ok());
+        assert!(verify_listing_ownership(
+            &[copy.clone(), ev.clone()],
+            listing,
+            &owner.public_key().to_hex()
+        )
+        .is_ok());
+
+        // d) the function only checks "this signer has a valid listing event";
+        // it does not decide ownership (the registry does). A foreign author
+        // is NOT the registered owner: when only the owner's event is present
+        // the foreign signer has no event of their own -> Err. With their own
+        // (copied) event present the function passes for them, which is why
+        // the invoice handler must pass the REGISTERED owner, never the
+        // caller. That is asserted in the registry tests below.
+        assert!(verify_listing_ownership(
+            std::slice::from_ref(&ev),
             listing,
             &other.public_key().to_hex()
         )
@@ -1865,14 +1945,22 @@ mod tests {
         )
         .is_ok());
 
-        // g) conflicting valid events from different authors, same listing id
+        // g) F2: a conflicting valid event from another author does NOT block
+        // the registered owner's valid event (only the owner's event is
+        // decisive; a copy can never deny the owner's promotion).
         let conflict = listing_event(&other, listing, listing);
         assert!(verify_listing_ownership(
-            &[ev.clone(), conflict],
+            &[ev.clone(), conflict.clone()],
             listing,
             &owner.public_key().to_hex()
         )
-        .is_err());
+        .is_ok());
+        assert!(verify_listing_ownership(
+            &[conflict, ev.clone()],
+            listing,
+            &owner.public_key().to_hex()
+        )
+        .is_ok());
 
         // events of another kind are ignored
         let wrong_kind = EventBuilder::new(Kind::Custom(1), "not a listing")
@@ -1941,9 +2029,10 @@ mod tests {
             verify_listing_event(&[ev], &ev_id, listing, &owner.public_key().to_hex()).unwrap();
         assert_eq!(verified.id.to_hex(), ev_id);
 
-        let resp = register_listing_ownership(&pool, listing, &owner.public_key().to_hex(), &ev_id)
-            .await
-            .unwrap();
+        let resp =
+            register_listing_ownership(&pool, listing, &owner.public_key().to_hex(), &ev_id, false)
+                .await
+                .unwrap();
         assert!(resp.created);
         assert_eq!(resp.owner_pubkey, owner.public_key().to_hex());
         assert_eq!(resp.original_event_id, ev_id);
@@ -1992,14 +2081,19 @@ mod tests {
         .is_ok());
         // ...but once the real owner has registered, the attacker's copy can
         // never replace the registry row.
-        register_listing_ownership(&pool, listing, &owner.public_key().to_hex(), &ev_id)
+        register_listing_ownership(&pool, listing, &owner.public_key().to_hex(), &ev_id, false)
             .await
             .unwrap();
-        let err =
-            register_listing_ownership(&pool, listing, &attacker.public_key().to_hex(), &copy_id)
-                .await
-                .err()
-                .unwrap();
+        let err = register_listing_ownership(
+            &pool,
+            listing,
+            &attacker.public_key().to_hex(),
+            &copy_id,
+            false,
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(err.contains("already owned"));
         assert_eq!(
             listing_owner(&pool, listing)
@@ -2072,13 +2166,13 @@ mod tests {
         let ev_id = hex_event_id(&ev);
         let owner_hex = owner.public_key().to_hex();
 
-        let first = register_listing_ownership(&pool, listing, &owner_hex, &ev_id)
+        let first = register_listing_ownership(&pool, listing, &owner_hex, &ev_id, false)
             .await
             .unwrap();
         assert!(first.created);
 
         // Repeat by the same owner is idempotent and does not change the row.
-        let second = register_listing_ownership(&pool, listing, &owner_hex, &ev_id)
+        let second = register_listing_ownership(&pool, listing, &owner_hex, &ev_id, false)
             .await
             .unwrap();
         assert!(!second.created);
@@ -2086,38 +2180,109 @@ mod tests {
         assert_eq!(second.original_event_id, ev_id);
 
         // A different owner is refused and cannot take the listing.
-        let third =
-            register_listing_ownership(&pool, listing, &attacker.public_key().to_hex(), &ev_id)
-                .await
-                .err()
-                .unwrap();
+        let third = register_listing_ownership(
+            &pool,
+            listing,
+            &attacker.public_key().to_hex(),
+            &ev_id,
+            false,
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(third.contains("already owned"));
         let row = listing_owner(&pool, listing).await.unwrap().unwrap();
         assert_eq!(row.owner_pubkey, owner_hex);
     }
 
     #[tokio::test]
-    async fn registry_refuses_to_let_a_legacy_promotion_row_become_ownership() {
+    async fn legacy_promotion_history_only_lets_the_historical_seller_register() {
         let pool = migrated_pool().await;
         let owner = Keys::generate();
+        let stranger = Keys::generate();
         let listing = "9a7e1d3c-1111-4a2b-8c3d-000000000106";
         let ev = listing_event(&owner, listing, listing);
         let ev_id = hex_event_id(&ev);
-        // A pre-registry promotion row exists for this listing.
+        let owner_hex = owner.public_key().to_hex();
+        // A pre-registry promotion row exists for this listing, paid by `owner`.
         sqlx::query(
             "INSERT INTO listing_promotions (id, listing_id, seller_pubkey, payment_hash, invoice, amount_sats, duration_days, status, created_at) \
-             VALUES ('legacy1', ?, 'someone', 'hash-legacy', 'inv', 1000, 1, 'pending', 1)",
+             VALUES ('legacy1', ?, ?, 'hash-legacy', 'inv', 1000, 1, 'pending', 1)",
         )
         .bind(listing)
+        .bind(&owner_hex)
         .execute(&pool)
         .await
         .unwrap();
 
-        let err = register_listing_ownership(&pool, listing, &owner.public_key().to_hex(), &ev_id)
+        // F1: the identity recorded in the promotion history CAN register the
+        // listing (the old code refused it permanently).
+        let ok = register_listing_ownership(&pool, listing, &owner_hex, &ev_id, false)
             .await
-            .err()
             .unwrap();
-        assert!(err.contains("manual review"));
+        assert!(ok.created);
+        assert_eq!(ok.owner_pubkey, owner_hex);
+
+        // F1/F3: another identity cannot register it, history does not transfer.
+        let listing2 = "9a7e1d3c-1111-4a2b-8c3d-000000000112";
+        let ev2 = listing_event(&stranger, listing2, listing2);
+        let ev2_id = hex_event_id(&ev2);
+        sqlx::query(
+            "INSERT INTO listing_promotions (id, listing_id, seller_pubkey, payment_hash, invoice, amount_sats, duration_days, status, created_at) \
+             VALUES ('legacy2', ?, ?, 'hash-legacy2', 'inv', 1000, 1, 'pending', 1)",
+        )
+        .bind(listing2)
+        .bind(&owner_hex)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let err = register_listing_ownership(
+            &pool,
+            listing2,
+            &stranger.public_key().to_hex(),
+            &ev2_id,
+            false,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(err.contains("belongs to another pubkey"));
+        assert!(listing_owner(&pool, listing2).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn competing_author_on_relays_blocks_first_registration() {
+        let pool = migrated_pool().await;
+        let owner = Keys::generate();
+        let attacker = Keys::generate();
+        let listing = "9a7e1d3c-1111-4a2b-8c3d-000000000113";
+        let owner_ev = listing_event(&owner, listing, listing);
+        let attacker_ev = listing_event(&attacker, listing, listing);
+        let attacker_id = hex_event_id(&attacker_ev);
+
+        // F3: the attacker's copy is present together with the owner's event on
+        // the relays -> `other_author_present` is true for the attacker.
+        let relay_events = vec![owner_ev, attacker_ev];
+        let authors = valid_listing_authors(&relay_events, listing);
+        let attacker_has_foreign = authors.iter().any(|p| {
+            !p.to_hex()
+                .eq_ignore_ascii_case(&attacker.public_key().to_hex())
+        });
+        assert!(
+            attacker_has_foreign,
+            "the owner's event is a competing claim"
+        );
+        let err = register_listing_ownership(
+            &pool,
+            listing,
+            &attacker.public_key().to_hex(),
+            &attacker_id,
+            attacker_has_foreign,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(err.contains("claimed by another author"));
         assert!(listing_owner(&pool, listing).await.unwrap().is_none());
     }
 
@@ -2130,7 +2295,7 @@ mod tests {
         let ev = listing_event(&owner, listing, listing);
         let ev_id = hex_event_id(&ev);
         let owner_hex = owner.public_key().to_hex();
-        register_listing_ownership(&pool, listing, &owner_hex, &ev_id)
+        register_listing_ownership(&pool, listing, &owner_hex, &ev_id, false)
             .await
             .unwrap();
 
@@ -2197,8 +2362,8 @@ mod tests {
         let a_hex = a.public_key().to_hex();
         let b_hex = b.public_key().to_hex();
         let (ra, rb) = tokio::join!(
-            register_listing_ownership(&pool, listing, &a_hex, &ida),
-            register_listing_ownership(&pool, listing, &b_hex, &idb)
+            register_listing_ownership(&pool, listing, &a_hex, &ida, false),
+            register_listing_ownership(&pool, listing, &b_hex, &idb, false)
         );
         // At most one of the two different owners may win. (Whichever wins is
         // the single owner; the other gets "already owned".)
@@ -2212,7 +2377,7 @@ mod tests {
         } else {
             (&a, &a_hex, &ida)
         };
-        let err = register_listing_ownership(&pool, listing, loser.1, loser.2)
+        let err = register_listing_ownership(&pool, listing, loser.1, loser.2, false)
             .await
             .err()
             .unwrap();
@@ -2242,5 +2407,34 @@ mod tests {
         // And the copier's own pubkey does not match any registered owner,
         // because the registry has owner (not copier).
         assert_ne!(copier.public_key().to_hex(), owner.public_key().to_hex());
+    }
+
+    #[test]
+    fn valid_listing_authors_collects_only_verified_listing_events() {
+        let owner = Keys::generate();
+        let other = Keys::generate();
+        let listing = "listing-authors-111";
+        let ev = listing_event(&owner, listing, listing);
+        let copy = listing_event(&other, listing, listing);
+        // forged event (content tampered after signing) is ignored
+        let mut json: serde_json::Value = serde_json::from_str(&ev.as_json()).unwrap();
+        json["content"] = serde_json::json!(serde_json::json!({
+            "type": LISTING_CONTENT_TYPE,
+            "listingId": listing,
+            "title": "forged"
+        })
+        .to_string());
+        let forged: Event = Event::from_json(json.to_string()).unwrap();
+
+        let authors = valid_listing_authors(&[ev, copy, forged], listing);
+        assert_eq!(authors.len(), 2);
+        assert!(authors.iter().any(|p| *p == owner.public_key()));
+        assert!(authors.iter().any(|p| *p == other.public_key()));
+
+        // a foreign listing id never matches
+        let wrong = listing_event(&owner, "another-id", "another-id");
+        assert!(valid_listing_authors(&[wrong], listing).is_empty());
+        // invalid listing ids yield no authors
+        assert!(valid_listing_authors(&[], "").is_empty());
     }
 }
