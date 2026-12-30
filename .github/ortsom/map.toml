@@ -158,3 +158,8 @@ uncovered = "standalone Stage A DM diagnostic helper; not part of mostrod or any
 name = "telegram per-user bot notifications"
 paths = ["src/telegram/**"]
 uncovered = "no ortsom scenario yet (notifications are a side channel: they read finished trade state and never touch escrow, settlement or the trade state machine)"
+
+[[rule]]
+name = "marketplace promotions backend"
+paths = ["src/marketplace_promotions.rs"]
+uncovered = "no ortsom scenario yet (the marketplace promotions backend is an opt-in, isolated HTTP API: promotions, listing ownership claims/reports/ratings; it never touches escrow, settlement or the trade state machine; covered by unit tests in src/marketplace_promotions.rs)"
