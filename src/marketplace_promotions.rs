@@ -537,7 +537,7 @@ pub async fn reconcile_pending(
 pub fn build_promotions_event(
     keys: &Keys,
     promos: &[PromotionRow],
-) -> Result<Event, nostr_sdk::error::Error> {
+) -> Result<Event, nostr::error::Error> {
     let items: Vec<serde_json::Value> = promos
         .iter()
         .map(|p| {
