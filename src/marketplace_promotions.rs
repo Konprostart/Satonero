@@ -723,13 +723,11 @@ pub fn http_bind() -> (String, u16) {
 mod tests {
     use super::*;
 
-    fn migrated_pool() -> sqlx::SqlitePool {
+    async fn migrated_pool() -> sqlx::SqlitePool {
         // Tests use an in-memory SQLite DB with the migration applied.
-        futures::executor::block_on(async {
-            let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-            sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-            pool
-        })
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        pool
     }
 
     #[test]
@@ -756,7 +754,10 @@ mod tests {
     #[test]
     fn nip98_accepts_valid_event_and_returns_pubkey() {
         let keys = Keys::generate();
-        let now = 1_700_000_000u64;
+        let real_now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
         let event = EventBuilder::new(Kind::Custom(27235), "promote")
             .tags(vec![
                 Tag::custom(
@@ -764,17 +765,10 @@ mod tests {
                     ["https://satonero.example/marketplace/promotions/invoice"],
                 ),
                 Tag::custom("method", ["POST"]),
-                Tag::custom("expiration", [(now + 60).to_string()]),
+                Tag::custom("expiration", [(real_now + 60).to_string()]),
             ])
             .finalize(&keys)
             .unwrap();
-        // Fix created_at to `now` so the ±300 s window accepts it:
-        // EventBuilder sets created_at to "now" (real clock); use real now.
-        let real_now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        let _ = now;
         let header = format!("Nostr {}", b64_encode(event.as_json().as_bytes()));
         let pk = verify_nip98(
             Some(&header),
@@ -817,10 +811,10 @@ mod tests {
         .is_err());
     }
 
-    #[test]
-    fn mark_paid_is_idempotent_and_extends_existing_promotion() {
-        let pool = migrated_pool();
-        futures::executor::block_on(async {
+    #[tokio::test]
+    async fn mark_paid_is_idempotent_and_extends_existing_promotion() {
+        let pool = migrated_pool().await;
+        {
             sqlx::query(
                 "INSERT INTO listing_promotions (id, listing_id, seller_pubkey, payment_hash, invoice, amount_sats, duration_days, status, created_at) \
                  VALUES ('p1','l1','seller1','hash1','inv1',5000,7,'pending',1000)",
@@ -852,13 +846,13 @@ mod tests {
             assert_eq!(r3.status, "active");
             // expires_at of the new promo = max(now, first_expiry) + 7 days
             assert!(r3.expires_at.unwrap() >= first_expiry + 7 * 86_400 - 5);
-        });
+        }
     }
 
-    #[test]
-    fn expired_promotions_are_swept_and_not_active() {
-        let pool = migrated_pool();
-        futures::executor::block_on(async {
+    #[tokio::test]
+    async fn expired_promotions_are_swept_and_not_active() {
+        let pool = migrated_pool().await;
+        {
             sqlx::query(
                 "INSERT INTO listing_promotions (id, listing_id, seller_pubkey, payment_hash, invoice, amount_sats, duration_days, status, created_at, paid_at, starts_at, expires_at) \
                  VALUES ('old','l1','seller1','h-old','inv',1000,1,'active',1,1,1,2)",
@@ -871,13 +865,13 @@ mod tests {
             assert!(active_promotions(&pool).await.unwrap().is_empty());
             let st = promotion_status(&pool, "old").await.unwrap().unwrap();
             assert_eq!(st.status, "expired");
-        });
+        }
     }
 
-    #[test]
-    fn status_of_pending_never_reports_active() {
-        let pool = migrated_pool();
-        futures::executor::block_on(async {
+    #[tokio::test]
+    async fn status_of_pending_never_reports_active() {
+        let pool = migrated_pool().await;
+        {
             let now = now_secs();
             sqlx::query(
                 "INSERT INTO listing_promotions (id, listing_id, seller_pubkey, payment_hash, invoice, amount_sats, duration_days, status, created_at) \
@@ -892,7 +886,7 @@ mod tests {
             assert!(paid_at_none(&st));
             // And an unpaid pending row is not returned as active.
             assert!(active_promotions(&pool).await.unwrap().is_empty());
-        });
+        }
     }
 
     fn paid_at_none(st: &PromotionStatusResponse) -> bool {
