@@ -547,10 +547,8 @@ async fn start_marketplace_promotions(ctx: &AppContext, client: &Client, keys: &
         pool: ctx.pool_arc(),
         lnd: Arc::new(tokio::sync::Mutex::new(ln)),
         keys: keys.clone(),
-        client: client.clone(),
         prices,
         public_base_url,
-        listing_lookup_timeout_secs: cfg.listing_lookup_timeout_seconds.clamp(1, 60),
         rate_limiter: Arc::new(marketplace_promotions::PubkeyRateLimiter::new()),
     };
     let app = marketplace_promotions::router(state);
