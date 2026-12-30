@@ -1402,14 +1402,20 @@ mod tests {
         let ev = listing_event(&owner, listing, listing);
 
         // a) legitimate owner
-        assert!(
-            verify_listing_ownership(&[ev.clone()], listing, &owner.public_key().to_hex()).is_ok()
-        );
+        assert!(verify_listing_ownership(
+            std::slice::from_ref(&ev),
+            listing,
+            &owner.public_key().to_hex()
+        )
+        .is_ok());
 
         // b) different authenticated user cannot promote someone else's listing
-        assert!(
-            verify_listing_ownership(&[ev.clone()], listing, &other.public_key().to_hex()).is_err()
-        );
+        assert!(verify_listing_ownership(
+            std::slice::from_ref(&ev),
+            listing,
+            &other.public_key().to_hex()
+        )
+        .is_err());
 
         // A copy published under another key with the same listing id is a
         // conflict and is rejected for both parties.
@@ -1438,14 +1444,14 @@ mod tests {
             "title": "forged",
         })
         .to_string());
-        let forged: Event = Event::from_json(&json.to_string()).unwrap();
+        let forged: Event = Event::from_json(json.to_string()).unwrap();
         assert!(
             verify_listing_ownership(&[forged], listing, &owner.public_key().to_hex()).is_err()
         );
 
         // d) incorrect listing id (event exists for another id)
         assert!(verify_listing_ownership(
-            &[ev.clone()],
+            std::slice::from_ref(&ev),
             "other-listing",
             &owner.public_key().to_hex()
         )
