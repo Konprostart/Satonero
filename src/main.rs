@@ -551,6 +551,7 @@ async fn start_marketplace_promotions(ctx: &AppContext, client: &Client, keys: &
         prices,
         public_base_url,
         listing_lookup_timeout_secs: cfg.listing_lookup_timeout_seconds.clamp(1, 60),
+        rate_limiter: Arc::new(marketplace_promotions::PubkeyRateLimiter::new()),
     };
     let app = marketplace_promotions::router(state);
     let bind = format!("{}:{}", cfg.listen_address, cfg.port);
@@ -578,6 +579,9 @@ async fn start_marketplace_promotions(ctx: &AppContext, client: &Client, keys: &
         keys.clone(),
         cfg.reconcile_interval_seconds,
     );
+    // Server-side observation of listing events: the operator's own record of
+    // who published a listing first (used by the ownership registration).
+    marketplace_promotions::spawn_listing_observer(ctx.pool_arc(), client.clone());
 }
 
 /// Install the protocol-v2 anti-spam gate and warm its active-trade-pubkey
