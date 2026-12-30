@@ -1115,17 +1115,29 @@ pub struct MarketplacePromotionsSettings {
     /// HTTP listen port for the promotion endpoints.
     #[serde(default = "default_promotions_port")]
     pub port: u16,
+    /// Canonical public base URL of the promotions API as reached by clients
+    /// behind the TLS reverse proxy, e.g. `https://satonero.example`.
+    /// Used to validate NIP-98 `u` tags; request Host / X-Forwarded-* headers
+    /// are never trusted. Required (HTTPS) when the subsystem is enabled.
+    #[serde(default)]
+    pub public_base_url: String,
+    /// How long the backend waits for relays to return recognised listing
+    /// events (kind 30019) when verifying listing ownership (seconds).
+    #[serde(default = "default_promotions_listing_timeout")]
+    pub listing_lookup_timeout_seconds: u64,
     /// How often the background job reconciles LND payments, sweeps expired
     /// promotions and republishes the operator's Nostr event (seconds).
     #[serde(default = "default_promotions_interval")]
     pub reconcile_interval_seconds: u64,
-    /// Price (sats) for a 1-day promotion.
+    /// Price (sats) for a 1-day promotion. Config is the single source of
+    /// truth for prices; the mobile app fetches these from the backend.
     #[serde(default = "default_promotions_price_1d")]
     pub price_1_day_sats: i64,
     /// Price (sats) for a 7-day promotion.
     #[serde(default = "default_promotions_price_7d")]
     pub price_7_days_sats: i64,
-    /// Price (sats) for a 30-day promotion.
+    /// Price (sats) for a 30-day promotion. Also the base rate for custom
+    /// durations (charged proportionally, rounded up).
     #[serde(default = "default_promotions_price_30d")]
     pub price_30_days_sats: i64,
 }
@@ -1139,14 +1151,17 @@ fn default_promotions_port() -> u16 {
 fn default_promotions_interval() -> u64 {
     30
 }
+fn default_promotions_listing_timeout() -> u64 {
+    10
+}
 fn default_promotions_price_1d() -> i64 {
-    1000
+    2000
 }
 fn default_promotions_price_7d() -> i64 {
-    5000
+    10000
 }
 fn default_promotions_price_30d() -> i64 {
-    15000
+    30000
 }
 
 impl Default for MarketplacePromotionsSettings {
@@ -1155,6 +1170,8 @@ impl Default for MarketplacePromotionsSettings {
             enabled: false,
             listen_address: default_promotions_listen_address(),
             port: default_promotions_port(),
+            public_base_url: String::new(),
+            listing_lookup_timeout_seconds: default_promotions_listing_timeout(),
             reconcile_interval_seconds: default_promotions_interval(),
             price_1_day_sats: default_promotions_price_1d(),
             price_7_days_sats: default_promotions_price_7d(),

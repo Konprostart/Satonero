@@ -91,30 +91,177 @@ pub const PROMOTION_CONTENT_TYPE: &str = "satonero_listing_promotion";
 
 /// Invoice lifetime (seconds) — the seller has 1 hour to pay.
 pub const INVOICE_EXPIRY_SECS: i64 = 3600;
-/// Default prices (sats) — authoritative on the backend. Change here (or via
-/// the DB row generator) after the operator approves them.
-pub const PRICE_1_DAY_SATS: i64 = 1000;
-pub const PRICE_7_DAYS_SATS: i64 = 5000;
-pub const PRICE_30_DAYS_SATS: i64 = 15000;
+/// Supported promotion durations (days) with a dedicated package price.
+pub const PACKAGE_DAYS: [i64; 3] = [1, 7, 30];
+/// Hard upper bound for custom durations.
 pub const MAX_PROMOTION_DAYS: i64 = 365;
+/// Hard upper bound for a configured package price (1 BTC) so a typo cannot
+/// produce an absurd invoice.
+pub const MAX_PROMOTION_PRICE_SATS: i64 = 100_000_000;
 /// Upper bound in the published event, keeping it small.
 pub const MAX_PUBLISHED_PROMOTIONS: usize = 50;
+/// Marketplace listing events (NIP-15 style classifieds published by the app).
+pub const LISTING_KIND: u16 = 30019;
+pub const LISTING_D_TAG_PREFIX: &str = "satonero-marketplace";
+pub const LISTING_CONTENT_TYPE: &str = "satonero_marketplace_listing";
+/// Maximum kind-30019 events kept from one relay query.
+const LISTING_FETCH_LIMIT: usize = 50;
 
-/// Price (sats) for a requested duration in days. Server-side authority — the
-/// client's amount is never read. Exact packages: 1, 7, 30 days; other
-/// durations are priced linearly at the 30-day daily rate rounded up to the
-/// nearest 1 sat, with a 1-day minimum.
-pub fn price_for_days(days: i64) -> Option<i64> {
-    if days <= 0 || days > MAX_PROMOTION_DAYS {
-        return None;
+/// Promotion prices. The single source of truth is the daemon configuration
+/// (`[marketplace_promotions] price_*_sats`): the app fetches them from
+/// `GET /marketplace/promotions/packages` and never supplies an amount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromotionPrices {
+    pub price_1_day_sats: i64,
+    pub price_7_days_sats: i64,
+    pub price_30_days_sats: i64,
+}
+
+impl PromotionPrices {
+    pub fn from_settings(cfg: &crate::config::types::MarketplacePromotionsSettings) -> Self {
+        Self {
+            price_1_day_sats: cfg.price_1_day_sats,
+            price_7_days_sats: cfg.price_7_days_sats,
+            price_30_days_sats: cfg.price_30_days_sats,
+        }
     }
-    match days {
-        1 => Some(PRICE_1_DAY_SATS),
-        7 => Some(PRICE_7_DAYS_SATS),
-        30 => Some(PRICE_30_DAYS_SATS),
-        // Custom duration: proportional to the 30-day package, at least 1 day.
-        n => Some(((PRICE_30_DAYS_SATS * n) + 29) / 30),
+
+    /// Validates the operator-configured prices: positive, bounded and safe
+    /// against overflow for any supported duration.
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, value) in [
+            ("price_1_day_sats", self.price_1_day_sats),
+            ("price_7_days_sats", self.price_7_days_sats),
+            ("price_30_days_sats", self.price_30_days_sats),
+        ] {
+            if value <= 0 {
+                return Err(format!("{name} must be a positive number of sats"));
+            }
+            if value > MAX_PROMOTION_PRICE_SATS {
+                return Err(format!(
+                    "{name} must not exceed {MAX_PROMOTION_PRICE_SATS} sats"
+                ));
+            }
+        }
+        // Overflow check for the most expensive custom duration.
+        let max_custom =
+            i128::from(self.price_30_days_sats) * i128::from(MAX_PROMOTION_DAYS) / 30 + 1;
+        if max_custom > i128::from(MAX_PROMOTION_PRICE_SATS) * i128::from(MAX_PROMOTION_DAYS) {
+            return Err("price_30_days_sats overflows supported durations".into());
+        }
+        Ok(())
     }
+
+    /// The packages advertised to the app (`GET /packages`).
+    pub fn packages(&self) -> Vec<PriceEntry> {
+        vec![
+            PriceEntry {
+                days: 1,
+                price_sats: self.price_1_day_sats,
+            },
+            PriceEntry {
+                days: 7,
+                price_sats: self.price_7_days_sats,
+            },
+            PriceEntry {
+                days: 30,
+                price_sats: self.price_30_days_sats,
+            },
+        ]
+    }
+
+    /// Price (sats) for a requested duration in days. Server-side authority —
+    /// the client's amount is never read. Exact packages: 1, 7, 30 days; other
+    /// durations are priced proportionally to the configured 30-day price,
+    /// rounded up to the nearest sat.
+    pub fn price_for_days(&self, days: i64) -> Option<i64> {
+        if days <= 0 || days > MAX_PROMOTION_DAYS {
+            return None;
+        }
+        match days {
+            1 => Some(self.price_1_day_sats),
+            7 => Some(self.price_7_days_sats),
+            30 => Some(self.price_30_days_sats),
+            n => {
+                let scaled = i128::from(self.price_30_days_sats) * i128::from(n);
+                let total = (scaled + 29) / 30;
+                if total <= 0 || total > i128::from(i64::MAX) {
+                    None
+                } else {
+                    Some(total as i64)
+                }
+            }
+        }
+    }
+}
+
+/// Validates and normalizes the operator-configured public base URL.
+///
+/// The canonical public URL is the only authority for NIP-98 `u` tags:
+/// request `Host` / `X-Forwarded-Proto` / `Forwarded` headers are never
+/// trusted (they are client-controlled behind a reverse proxy). Production
+/// requires HTTPS; plain http is accepted only for loopback (local dev/tests).
+pub fn normalize_public_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("public_base_url is not configured".into());
+    }
+    let url = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("public_base_url is not a valid URL: {e}"))?;
+    match url.scheme() {
+        "https" => {}
+        "http" => {
+            let host = url.host_str().unwrap_or("");
+            if !matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]") {
+                return Err(
+                    "public_base_url must use https:// (http is only allowed for loopback)".into(),
+                );
+            }
+        }
+        other => return Err(format!("public_base_url must use https://, got {other}")),
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("public_base_url must not contain credentials".into());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("public_base_url must not contain a query or fragment".into());
+    }
+    if url.cannot_be_a_base() || url.host_str().unwrap_or("").is_empty() {
+        return Err("public_base_url has no host".into());
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// Builds the canonical expected URL for a promotion API request path from
+/// the configured public base URL. Request host headers are ignored.
+pub fn expected_public_url(public_base_url: &str, request_path: &str) -> Result<String, String> {
+    let base = normalize_public_base_url(public_base_url)?;
+    if !request_path.starts_with('/')
+        || request_path.contains('?')
+        || request_path.contains('#')
+        || request_path.contains("..")
+    {
+        return Err("invalid request path".into());
+    }
+    Ok(format!("{base}{request_path}"))
+}
+
+/// Compares two URLs by scheme, host, port, path, query and fragment.
+fn same_public_url(expected: &str, candidate: &str) -> bool {
+    let (Ok(e), Ok(c)) = (
+        reqwest::Url::parse(expected.trim()),
+        reqwest::Url::parse(candidate.trim()),
+    ) else {
+        return false;
+    };
+    e.scheme() == c.scheme()
+        && e.host_str() == c.host_str()
+        && e.port_or_known_default() == c.port_or_known_default()
+        && e.path() == c.path()
+        && e.query() == c.query()
+        && e.fragment() == c.fragment()
+        && e.username() == c.username()
+        && e.password() == c.password()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -178,12 +325,14 @@ pub fn verify_nip98(
         return Err("stale auth event".into());
     }
 
-    // Tags: `u` must match the request URL (exact or without query part).
+    // Tags: every `u` tag must equal the canonical expected public URL.
+    // The comparison is done on parsed URLs (scheme, host, effective port,
+    // path, query, fragment) — never on raw strings or request host headers.
     let tags = obj
         .get("tags")
         .and_then(|v| v.as_array())
         .ok_or("missing tags")?;
-    let mut url_ok = false;
+    let mut u_tags: Vec<&str> = Vec::new();
     let mut method_ok = false;
     let mut exp_ok = true;
     for t in tags {
@@ -194,8 +343,8 @@ pub fn verify_nip98(
         let val = arr.get(1).and_then(|v| v.as_str()).unwrap_or("");
         match name {
             "u" => {
-                if val == url || val.split('?').next() == url.split('?').next() {
-                    url_ok = true;
+                if !val.is_empty() {
+                    u_tags.push(val);
                 }
             }
             "method" => {
@@ -212,8 +361,8 @@ pub fn verify_nip98(
             _ => {}
         }
     }
-    if !url_ok {
-        return Err("u tag does not match request url".into());
+    if u_tags.is_empty() || !u_tags.iter().all(|u| same_public_url(url, u)) {
+        return Err("u tag does not match the expected public URL".into());
     }
     if !method_ok {
         return Err("method tag does not match request method".into());
@@ -229,6 +378,111 @@ pub fn verify_nip98(
         .map_err(|_| "invalid event signature".to_string())?;
 
     Ok(pubkey.to_string())
+}
+
+// ─── Listing ownership (independent verification on Nostr) ──────────────────
+
+/// A listing id is the app-generated UUID stored in the kind-30019 content and
+/// in its `d` tag (`satonero-marketplace:<id>`). Validate before using it in
+/// filters and database queries.
+pub fn valid_listing_id(listing_id: &str) -> bool {
+    let s = listing_id.trim();
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The NIP-33 `d` tag of the listing's kind-30019 event.
+pub fn listing_d_tag(listing_id: &str) -> String {
+    format!("{LISTING_D_TAG_PREFIX}:{listing_id}")
+}
+
+/// Fetches kind-30019 listing events for `listing_id` from the daemon's
+/// connected Nostr relays. Fails closed: a relay query error is returned so
+/// no promotion invoice is ever created when ownership cannot be verified.
+pub async fn fetch_listing_events(
+    client: &Client,
+    listing_id: &str,
+    timeout: Duration,
+) -> Result<Vec<Event>, String> {
+    if !valid_listing_id(listing_id) {
+        return Err("invalid listing id".into());
+    }
+    let filter = Filter::new()
+        .kind(Kind::Custom(LISTING_KIND))
+        .identifier(listing_d_tag(listing_id))
+        .limit(LISTING_FETCH_LIMIT);
+    match client.fetch_events(filter).timeout(timeout).await {
+        Ok(events) => Ok(events.iter().cloned().collect()),
+        Err(e) => Err(format!("relay query failed: {e}")),
+    }
+}
+
+/// Independently verifies that `listing_id` is a real Marketplace listing
+/// (kind 30019) authored by `signer_pubkey`.
+///
+/// Every candidate event is fully verified (event id + schnorr signature).
+/// Events whose kind, `d` tag or content `type`/`listingId` do not match the
+/// requested id are ignored (forged or unrelated events cannot prove
+/// ownership). Valid listings for the same id from two different authors are
+/// treated as a conflict and rejected — a copy of someone else's listing id
+/// can never be promoted by the copier.
+pub fn verify_listing_ownership(
+    events: &[Event],
+    listing_id: &str,
+    signer_pubkey: &str,
+) -> Result<(), String> {
+    if !valid_listing_id(listing_id) {
+        return Err("invalid listing id".into());
+    }
+    let expected_d = listing_d_tag(listing_id);
+    let mut owners: Vec<PublicKey> = Vec::new();
+    for ev in events {
+        if ev.kind.as_u16() != LISTING_KIND {
+            continue;
+        }
+        if ev.tags.identifier().as_deref() != Some(expected_d.as_str()) {
+            continue;
+        }
+        let Ok(content) = serde_json::from_str::<serde_json::Value>(&ev.content) else {
+            continue;
+        };
+        if content.get("type").and_then(|v| v.as_str()) != Some(LISTING_CONTENT_TYPE) {
+            continue;
+        }
+        if content.get("listingId").and_then(|v| v.as_str()) != Some(listing_id) {
+            continue;
+        }
+        // Cryptographic verification: forged events (bad id/signature) never
+        // count as ownership proof.
+        if ev.verify().is_err() {
+            continue;
+        }
+        owners.push(ev.pubkey);
+    }
+    if owners.is_empty() {
+        return Err("listing not found on relays".into());
+    }
+    let first = owners[0];
+    if owners.iter().any(|p| *p != first) {
+        return Err("conflicting listing events from different authors".into());
+    }
+    if !first.to_hex().eq_ignore_ascii_case(signer_pubkey) {
+        return Err("authenticated user is not the owner of this listing".into());
+    }
+    Ok(())
+}
+
+/// Maps a relay fetch result to an ownership verdict. A failed fetch is never
+/// treated as success: no invoice is created when verification is incomplete.
+pub fn verify_listing_ownership_from_fetch(
+    fetched: Result<Vec<Event>, String>,
+    listing_id: &str,
+    signer_pubkey: &str,
+) -> Result<(), String> {
+    let events = fetched.map_err(|e| format!("listing ownership could not be verified: {e}"))?;
+    verify_listing_ownership(&events, listing_id, signer_pubkey)
 }
 
 // ─── Request/response payloads ───────────────────────────────────────────────
@@ -249,14 +503,13 @@ pub struct InvoiceResponse {
     pub expires_at: i64,
 }
 
+/// Public status projection. Deliberately minimal: the promotion id is an
+/// unguessable UUIDv4 and the endpoint is read-only; no payment, seller or
+/// invoice details are exposed.
 #[derive(Debug, Serialize)]
 pub struct PromotionStatusResponse {
     pub promotion_id: String,
-    pub listing_id: String,
     pub status: String,
-    pub amount_sats: i64,
-    pub duration_days: i64,
-    pub paid_at: Option<i64>,
     pub starts_at: Option<i64>,
     pub expires_at: Option<i64>,
 }
@@ -279,6 +532,7 @@ pub struct PriceEntry {
 pub async fn create_promotion_invoice(
     pool: &Pool<Sqlite>,
     ln_client: &mut LndConnector,
+    prices: &PromotionPrices,
     listing_id: &str,
     seller_pubkey: &str,
     duration_days: i64,
@@ -286,7 +540,13 @@ pub async fn create_promotion_invoice(
     if listing_id.trim().is_empty() || seller_pubkey.trim().is_empty() {
         return Err("listing_id and seller_pubkey are required".into());
     }
-    let sats = price_for_days(duration_days).ok_or("invalid duration")?;
+    if !valid_listing_id(listing_id) {
+        return Err("invalid listing id".into());
+    }
+    prices.validate()?;
+    let sats = prices
+        .price_for_days(duration_days)
+        .ok_or("invalid duration")?;
 
     // Reuse an unpaid pending promotion for the same listing+seller so a
     // retry/refresh does not spam LND with invoices (idempotent-ish). Only
@@ -480,11 +740,7 @@ pub async fn promotion_status(
     }
     Ok(Some(PromotionStatusResponse {
         promotion_id: p.id,
-        listing_id: p.listing_id,
         status,
-        amount_sats: p.amount_sats,
-        duration_days: p.duration_days,
-        paid_at: p.paid_at,
         starts_at: p.starts_at,
         expires_at: p.expires_at,
     }))
@@ -625,6 +881,12 @@ pub struct PromotionHttpState {
     pub lnd: Arc<tokio::sync::Mutex<LndConnector>>,
     pub keys: Keys,
     pub client: Client,
+    /// Authoritative prices loaded from `[marketplace_promotions]` at start.
+    pub prices: PromotionPrices,
+    /// Canonical public base URL (validated at start; HTTPS in production).
+    pub public_base_url: String,
+    /// Timeout for the kind-30019 ownership lookup on the relays (seconds).
+    pub listing_lookup_timeout_secs: u64,
 }
 
 pub fn router(state: PromotionHttpState) -> axum::Router {
@@ -636,21 +898,11 @@ pub fn router(state: PromotionHttpState) -> axum::Router {
         .with_state(state)
 }
 
-async fn handler_packages() -> axum::Json<Vec<PriceEntry>> {
-    axum::Json(vec![
-        PriceEntry {
-            days: 1,
-            price_sats: PRICE_1_DAY_SATS,
-        },
-        PriceEntry {
-            days: 7,
-            price_sats: PRICE_7_DAYS_SATS,
-        },
-        PriceEntry {
-            days: 30,
-            price_sats: PRICE_30_DAYS_SATS,
-        },
-    ])
+async fn handler_packages(
+    axum::extract::State(state): axum::extract::State<PromotionHttpState>,
+) -> axum::Json<Vec<PriceEntry>> {
+    // Authoritative prices from the daemon config; the app never computes them.
+    axum::Json(state.prices.packages())
 }
 
 async fn handler_invoice(
@@ -659,29 +911,48 @@ async fn handler_invoice(
 ) -> Result<axum::Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     use axum::http::StatusCode;
     let method = req.method().as_str().to_string();
-    let uri = req.uri().clone();
-    let url = format!("http://{}{}", uri.host().unwrap_or("localhost"), uri.path());
+    let path = req.uri().path().to_string();
+
+    // NIP-98 `u` validation uses ONLY the operator-configured canonical public
+    // URL (https in production). Request `Host`, `X-Forwarded-Proto`,
+    // `Forwarded` and similar client-controlled proxy headers are never used:
+    // behind Caddy the internal request is plain HTTP on loopback, while the
+    // app signs the public HTTPS URL.
+    let expected_url = expected_public_url(&state.public_base_url, &path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let auth = req
         .headers()
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok());
-    let pubkey =
-        verify_nip98(auth, &url, &method, now_secs()).map_err(|e| (StatusCode::UNAUTHORIZED, e))?;
+    let pubkey = verify_nip98(auth, &expected_url, &method, now_secs())
+        .map_err(|e| (StatusCode::UNAUTHORIZED, e))?;
 
-    // Body also carries the seller pubkey the client believes owns the listing.
-    // The authenticated NIP-98 pubkey must equal it — the client cannot pretend
-    // to be another seller. (Listing ownership itself is a Nostr fact: the app
-    // checks listing.sellerPubkey == current user before calling this endpoint.)
     let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let body: InvoiceRequest =
         serde_json::from_slice(&bytes).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    let _ = &state.pool;
+
+    // Independently verify that the listing exists on the Nostr relays and is
+    // authored by the same pubkey that signed the NIP-98 request. The client
+    // never supplies seller_pubkey; the authenticated identity is the only
+    // ownership claim, and it must match the on-relay kind-30019 event author.
+    let timeout = Duration::from_secs(state.listing_lookup_timeout_secs.clamp(1, 60));
+    let fetched = fetch_listing_events(&state.client, &body.listing_id, timeout).await;
+    let events = fetched.map_err(|e| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("listing ownership could not be verified: {e}"),
+        )
+    })?;
+    verify_listing_ownership(&events, &body.listing_id, &pubkey)
+        .map_err(|e| (StatusCode::FORBIDDEN, e))?;
+
     let mut ln = state.lnd.lock().await;
     let resp = create_promotion_invoice(
         &state.pool,
         &mut ln,
+        &state.prices,
         &body.listing_id,
         &pubkey,
         body.duration_days,
@@ -696,11 +967,9 @@ async fn handler_status(
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<axum::Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     use axum::http::StatusCode;
-    // Ensure the latest LND state is reflected before answering.
-    {
-        let mut ln = state.lnd.lock().await;
-        let _ = reconcile_pending(&state.pool, &mut ln).await;
-    }
+    // Read-only: GET never reconciles, never activates and never mutates.
+    // Activation is done exclusively by the background job after LND reports
+    // the invoice as SETTLED (settlement is the only activation authority).
     match promotion_status(&state.pool, &id)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
@@ -730,17 +999,96 @@ mod tests {
         pool
     }
 
+    fn test_prices() -> PromotionPrices {
+        PromotionPrices {
+            price_1_day_sats: 2000,
+            price_7_days_sats: 10000,
+            price_30_days_sats: 30000,
+        }
+    }
+
     #[test]
-    fn price_for_days_covers_packages_and_custom() {
-        assert_eq!(price_for_days(1), Some(PRICE_1_DAY_SATS));
-        assert_eq!(price_for_days(7), Some(PRICE_7_DAYS_SATS));
-        assert_eq!(price_for_days(30), Some(PRICE_30_DAYS_SATS));
-        assert_eq!(price_for_days(0), None);
-        assert_eq!(price_for_days(-1), None);
-        assert_eq!(price_for_days(MAX_PROMOTION_DAYS + 1), None);
-        // custom: proportional, at least 1 sat per day
-        assert!(price_for_days(3).unwrap() >= 3 * PRICE_30_DAYS_SATS / 30);
-        assert!(price_for_days(100).unwrap() > price_for_days(30).unwrap());
+    fn price_for_days_uses_configured_prices() {
+        let p = test_prices();
+        assert_eq!(p.price_for_days(1), Some(2000));
+        assert_eq!(p.price_for_days(7), Some(10000));
+        assert_eq!(p.price_for_days(30), Some(30000));
+        assert_eq!(p.price_for_days(0), None);
+        assert_eq!(p.price_for_days(-1), None);
+        assert_eq!(p.price_for_days(MAX_PROMOTION_DAYS + 1), None);
+        // custom: proportional to the configured 30-day price, rounded up
+        assert_eq!(p.price_for_days(3), Some(3000));
+        assert!(p.price_for_days(100).unwrap() > p.price_for_days(30).unwrap());
+    }
+
+    #[test]
+    fn prices_are_config_driven_and_validated() {
+        let cfg = crate::config::types::MarketplacePromotionsSettings::default();
+        let p = PromotionPrices::from_settings(&cfg);
+        assert_eq!(p.price_for_days(1), Some(2000));
+        assert_eq!(p.price_for_days(7), Some(10000));
+        assert_eq!(p.price_for_days(30), Some(30000));
+        assert!(p.validate().is_ok());
+        let entries: Vec<(i64, i64)> = p
+            .packages()
+            .into_iter()
+            .map(|e| (e.days, e.price_sats))
+            .collect();
+        assert_eq!(entries, vec![(1, 2000), (7, 10000), (30, 30000)]);
+
+        // Operator changes the config -> new prices for new invoices/packages.
+        let changed = crate::config::types::MarketplacePromotionsSettings {
+            price_1_day_sats: 2500,
+            price_7_days_sats: 12000,
+            price_30_days_sats: 40000,
+            ..cfg
+        };
+        let p2 = PromotionPrices::from_settings(&changed);
+        assert_eq!(p2.price_for_days(1), Some(2500));
+        assert_eq!(p2.price_for_days(7), Some(12000));
+        assert_eq!(p2.price_for_days(30), Some(40000));
+        assert_ne!(p.price_for_days(1), p2.price_for_days(1));
+
+        // Invalid values never pass validation.
+        assert!(PromotionPrices {
+            price_1_day_sats: 0,
+            ..p
+        }
+        .validate()
+        .is_err());
+        assert!(PromotionPrices {
+            price_7_days_sats: -5,
+            ..p
+        }
+        .validate()
+        .is_err());
+        assert!(PromotionPrices {
+            price_30_days_sats: MAX_PROMOTION_PRICE_SATS + 1,
+            ..p
+        }
+        .validate()
+        .is_err());
+    }
+
+    #[test]
+    fn public_base_url_validation_and_canonical_expected_url() {
+        let base = normalize_public_base_url("https://Satonero.Example/").unwrap();
+        assert_eq!(base, "https://satonero.example");
+        let expected = expected_public_url(&base, "/marketplace/promotions/invoice").unwrap();
+        // Internal plain-HTTP request headers behind Caddy never change the
+        // canonical expected URL the app signs.
+        assert_eq!(
+            expected,
+            "https://satonero.example/marketplace/promotions/invoice"
+        );
+        // http is accepted only for loopback (local dev/tests).
+        assert!(normalize_public_base_url("http://127.0.0.1:8765").is_ok());
+        assert!(normalize_public_base_url("http://satonero.example").is_err());
+        assert!(normalize_public_base_url("").is_err());
+        assert!(normalize_public_base_url("ftp://satonero.example").is_err());
+        assert!(normalize_public_base_url("https://satonero.example?x=1").is_err());
+        assert!(normalize_public_base_url("https://user:pass@satonero.example").is_err());
+        assert!(expected_public_url(&base, "/../etc").is_err());
     }
 
     #[test]
@@ -883,14 +1231,23 @@ mod tests {
             .unwrap();
             let st = promotion_status(&pool, "p").await.unwrap().unwrap();
             assert_eq!(st.status, "pending");
-            assert!(paid_at_none(&st));
+            // Minimal projection: no payment/seller/invoice details are exposed.
+            let v = serde_json::to_value(&st).unwrap();
+            assert_eq!(v.get("status").and_then(|x| x.as_str()), Some("pending"));
+            assert!(v.get("paid_at").is_none());
+            assert!(v.get("listing_id").is_none());
+            assert!(v.get("amount_sats").is_none());
+            assert!(v.get("duration_days").is_none());
             // And an unpaid pending row is not returned as active.
             assert!(active_promotions(&pool).await.unwrap().is_empty());
+            // Reading the status never activates the row.
+            let db_status: String =
+                sqlx::query_scalar("SELECT status FROM listing_promotions WHERE id = 'p'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(db_status, "pending");
         }
-    }
-
-    fn paid_at_none(st: &PromotionStatusResponse) -> bool {
-        st.paid_at.is_none()
     }
 
     #[test]
@@ -920,5 +1277,257 @@ mod tests {
             .any(|t| t.kind() == "d" && t.content() == Some(PROMOTIONS_D_TAG)));
         assert!(ev.content.contains(PROMOTION_CONTENT_TYPE));
         assert!(ev.verify().is_ok());
+    }
+
+    fn nip98_header(keys: &Keys, url: &str, method: &str, expiration: Option<i64>) -> String {
+        let mut tags = vec![Tag::custom("u", [url]), Tag::custom("method", [method])];
+        if let Some(exp) = expiration {
+            tags.push(Tag::custom("expiration", [exp.to_string()]));
+        }
+        let event = EventBuilder::new(Kind::Custom(27235), "promote")
+            .tags(tags)
+            .finalize(keys)
+            .unwrap();
+        format!("Nostr {}", b64_encode(event.as_json().as_bytes()))
+    }
+
+    #[test]
+    fn nip98_validates_canonical_public_url_cases() {
+        let keys = Keys::generate();
+        let real_now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let expected = expected_public_url(
+            "https://satonero.example",
+            "/marketplace/promotions/invoice",
+        )
+        .unwrap();
+
+        // a) valid public HTTPS URL
+        let ok = nip98_header(&keys, &expected, "POST", Some(real_now + 120));
+        assert_eq!(
+            verify_nip98(Some(&ok), &expected, "POST", real_now).unwrap(),
+            keys.public_key().to_hex()
+        );
+
+        // b) internal HTTP request behind a TLS reverse proxy: the internal
+        //    host/port headers (http://127.0.0.1:8765) are never used because
+        //    the expected URL is built from the configured public base URL.
+        assert_eq!(
+            expected,
+            "https://satonero.example/marketplace/promotions/invoice"
+        );
+        assert_eq!(
+            verify_nip98(Some(&ok), &expected, "POST", real_now).unwrap(),
+            keys.public_key().to_hex()
+        );
+
+        // c) wrong host
+        let wrong_host = nip98_header(
+            &keys,
+            "https://evil.example/marketplace/promotions/invoice",
+            "POST",
+            Some(real_now + 120),
+        );
+        assert!(verify_nip98(Some(&wrong_host), &expected, "POST", real_now).is_err());
+
+        // d) wrong scheme
+        let wrong_scheme = nip98_header(
+            &keys,
+            "http://satonero.example/marketplace/promotions/invoice",
+            "POST",
+            Some(real_now + 120),
+        );
+        assert!(verify_nip98(Some(&wrong_scheme), &expected, "POST", real_now).is_err());
+
+        // e) wrong path
+        let wrong_path = nip98_header(
+            &keys,
+            "https://satonero.example/marketplace/promotions/status/x",
+            "POST",
+            Some(real_now + 120),
+        );
+        assert!(verify_nip98(Some(&wrong_path), &expected, "POST", real_now).is_err());
+
+        // f) expired NIP-98 event (expiration tag in the past)
+        let expired = nip98_header(&keys, &expected, "POST", Some(real_now - 1));
+        assert!(verify_nip98(Some(&expired), &expected, "POST", real_now).is_err());
+
+        // f2) stale auth event (created_at outside the ±300 s window)
+        let still_fresh = nip98_header(&keys, &expected, "POST", Some(real_now + 5000));
+        assert!(verify_nip98(Some(&still_fresh), &expected, "POST", real_now + 1000).is_err());
+
+        // g) invalid signature (content tampered after signing)
+        let valid = EventBuilder::new(Kind::Custom(27235), "promote")
+            .tags(vec![
+                Tag::custom("u", [expected.as_str()]),
+                Tag::custom("method", ["POST"]),
+                Tag::custom("expiration", [(real_now + 120).to_string()]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&valid.as_json()).unwrap();
+        json["content"] = serde_json::json!("tampered");
+        let forged = format!("Nostr {}", b64_encode(json.to_string().as_bytes()));
+        assert!(verify_nip98(Some(&forged), &expected, "POST", real_now).is_err());
+
+        // missing method tag is rejected
+        let event = EventBuilder::new(Kind::Custom(27235), "promote")
+            .tags(vec![Tag::custom("u", [expected.as_str()])])
+            .finalize(&keys)
+            .unwrap();
+        let no_method = format!("Nostr {}", b64_encode(event.as_json().as_bytes()));
+        assert!(verify_nip98(Some(&no_method), &expected, "POST", real_now).is_err());
+    }
+
+    fn listing_event(keys: &Keys, d_listing_id: &str, content_listing_id: &str) -> Event {
+        let content = serde_json::json!({
+            "type": LISTING_CONTENT_TYPE,
+            "listingId": content_listing_id,
+            "title": "Golf",
+        })
+        .to_string();
+        EventBuilder::new(Kind::Custom(LISTING_KIND), content)
+            .tags(vec![Tag::identifier(listing_d_tag(d_listing_id))])
+            .finalize(keys)
+            .unwrap()
+    }
+
+    #[test]
+    fn ownership_requires_listing_authored_by_signer() {
+        let owner = Keys::generate();
+        let other = Keys::generate();
+        let listing = "9a7e1d3c-1111-4a2b-8c3d-000000000001";
+        let ev = listing_event(&owner, listing, listing);
+
+        // a) legitimate owner
+        assert!(
+            verify_listing_ownership(&[ev.clone()], listing, &owner.public_key().to_hex()).is_ok()
+        );
+
+        // b) different authenticated user cannot promote someone else's listing
+        assert!(
+            verify_listing_ownership(&[ev.clone()], listing, &other.public_key().to_hex()).is_err()
+        );
+
+        // A copy published under another key with the same listing id is a
+        // conflict and is rejected for both parties.
+        let copy = listing_event(&other, listing, listing);
+        assert!(verify_listing_ownership(
+            &[ev.clone(), copy],
+            listing,
+            &other.public_key().to_hex()
+        )
+        .is_err());
+        assert!(verify_listing_ownership(&[ev], listing, &owner.public_key().to_hex()).is_ok());
+    }
+
+    #[test]
+    fn ownership_rejects_forged_wrong_id_missing_and_conflicting_events() {
+        let owner = Keys::generate();
+        let other = Keys::generate();
+        let listing = "listing-abc";
+        let ev = listing_event(&owner, listing, listing);
+
+        // c) forged listing event: content changed after signing
+        let mut json: serde_json::Value = serde_json::from_str(&ev.as_json()).unwrap();
+        json["content"] = serde_json::json!(serde_json::json!({
+            "type": LISTING_CONTENT_TYPE,
+            "listingId": listing,
+            "title": "forged",
+        })
+        .to_string());
+        let forged: Event = Event::from_json(&json.to_string()).unwrap();
+        assert!(
+            verify_listing_ownership(&[forged], listing, &owner.public_key().to_hex()).is_err()
+        );
+
+        // d) incorrect listing id (event exists for another id)
+        assert!(verify_listing_ownership(
+            &[ev.clone()],
+            "other-listing",
+            &owner.public_key().to_hex()
+        )
+        .is_err());
+
+        // content listingId must match the requested id
+        let mismatch = listing_event(&owner, listing, "different-id");
+        assert!(
+            verify_listing_ownership(&[mismatch], listing, &owner.public_key().to_hex()).is_err()
+        );
+
+        // e) missing listing
+        assert!(verify_listing_ownership(&[], listing, &owner.public_key().to_hex()).is_err());
+
+        // f) relay unavailable -> fetch failure never verifies ownership
+        assert!(verify_listing_ownership_from_fetch(
+            Err("timeout".into()),
+            listing,
+            &owner.public_key().to_hex()
+        )
+        .is_err());
+        assert!(verify_listing_ownership_from_fetch(
+            Ok(vec![ev.clone()]),
+            listing,
+            &owner.public_key().to_hex()
+        )
+        .is_ok());
+
+        // g) conflicting valid events from different authors, same listing id
+        let conflict = listing_event(&other, listing, listing);
+        assert!(verify_listing_ownership(
+            &[ev.clone(), conflict],
+            listing,
+            &owner.public_key().to_hex()
+        )
+        .is_err());
+
+        // events of another kind are ignored
+        let wrong_kind = EventBuilder::new(Kind::Custom(1), "not a listing")
+            .tags(vec![Tag::identifier(listing_d_tag(listing))])
+            .finalize(&owner)
+            .unwrap();
+        assert!(
+            verify_listing_ownership(&[wrong_kind], listing, &owner.public_key().to_hex()).is_err()
+        );
+
+        // wrong content type is not a Marketplace listing
+        let wrong_type = EventBuilder::new(
+            Kind::Custom(LISTING_KIND),
+            serde_json::json!({"type": "other", "listingId": listing}).to_string(),
+        )
+        .tags(vec![Tag::identifier(listing_d_tag(listing))])
+        .finalize(&owner)
+        .unwrap();
+        assert!(
+            verify_listing_ownership(&[wrong_type], listing, &owner.public_key().to_hex()).is_err()
+        );
+
+        // malformed listing ids are rejected before any relay query
+        assert!(!valid_listing_id(""));
+        assert!(!valid_listing_id("bad id with spaces"));
+        assert!(!valid_listing_id("../../etc/passwd"));
+        assert!(!valid_listing_id(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn ownership_accepts_multiple_edits_from_the_same_author() {
+        let owner = Keys::generate();
+        let listing = "listing-xyz";
+        let a = listing_event(&owner, listing, listing);
+        let b = EventBuilder::new(
+            Kind::Custom(LISTING_KIND),
+            serde_json::json!({
+                "type": LISTING_CONTENT_TYPE,
+                "listingId": listing,
+                "title": "Golf 2",
+            })
+            .to_string(),
+        )
+        .tags(vec![Tag::identifier(listing_d_tag(listing))])
+        .finalize(&owner)
+        .unwrap();
+        assert!(verify_listing_ownership(&[a, b], listing, &owner.public_key().to_hex()).is_ok());
     }
 }

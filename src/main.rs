@@ -518,6 +518,24 @@ async fn start_marketplace_promotions(ctx: &AppContext, client: &Client, keys: &
     if !cfg.enabled {
         return;
     }
+    // Backend config is the single source of truth for prices; validate it
+    // before starting anything instead of silently using bad values.
+    let prices = marketplace_promotions::PromotionPrices::from_settings(cfg);
+    if let Err(e) = prices.validate() {
+        tracing::error!("marketplace promotions: invalid price config, HTTP API not started: {e}");
+        return;
+    }
+    // Canonical public URL used for NIP-98 `u` validation (HTTPS in production).
+    let public_base_url =
+        match marketplace_promotions::normalize_public_base_url(&cfg.public_base_url) {
+            Ok(url) => url,
+            Err(e) => {
+                tracing::error!(
+                    "marketplace promotions: invalid public_base_url, HTTP API not started: {e}"
+                );
+                return;
+            }
+        };
     let ln = match LndConnector::new().await {
         Ok(l) => l,
         Err(e) => {
@@ -530,6 +548,9 @@ async fn start_marketplace_promotions(ctx: &AppContext, client: &Client, keys: &
         lnd: Arc::new(tokio::sync::Mutex::new(ln)),
         keys: keys.clone(),
         client: client.clone(),
+        prices,
+        public_base_url,
+        listing_lookup_timeout_secs: cfg.listing_lookup_timeout_seconds.clamp(1, 60),
     };
     let app = marketplace_promotions::router(state);
     let bind = format!("{}:{}", cfg.listen_address, cfg.port);
