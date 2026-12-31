@@ -474,3 +474,52 @@ lnd_resynced_clear_after = 300
 # # attestation cannot carry more, and destinations cap it at 7 days by
 # # default.
 # lifetime_seconds = 604800
+
+# Marketplace paid listing promotions (Featured Listings slider). Opt-in,
+# disabled by default: when this section is absent or enabled = false the
+# subsystem is inert (no HTTP listener, no scheduler job, no Nostr event).
+#
+# The backend runs inside this same daemon process and is completely isolated
+# from trading: its own tables (listing_promotions, listing_ownership,
+# listing_claims), its own plain Lightning invoices (non-hold: the payment
+# settles to the node immediately), its own HTTP endpoints behind the reverse
+# proxy. It never touches orders, escrow, Cashu, chat or notifications.
+#
+# Flow:
+#   1. the app publishes an ordinary Nostr-native listing (local UUIDv4 id,
+#      signed kind 30019, relay) - no Marketplace API needed;
+#   2. the owner chooses "Promote listing" and proves ownership of that
+#      already-published listing by presenting the SIGNED event with a NIP-98
+#      request to POST /marketplace/listings/claim-existing;
+#   3. POST /marketplace/promotions/invoice (NIP-98) creates a Lightning
+#      invoice for the server-side price;
+#   4. the seller pays (app NWC wallet); the job polls LND and, when the
+#      invoice is SETTLED, the promotion becomes active (idempotent by
+#      payment hash) and the operator-signed kind-30078 event is republished;
+#   5. expired promotions are swept and the event republished.
+#
+# [marketplace_promotions]
+# enabled = false
+# # Bind address of the promotion HTTP API. Keep it on loopback: the public
+# # HTTPS endpoint must be a reverse-proxy route (Traefik), never this port.
+# # Inside a container, bind the container's own address (0.0.0.0 reaches the
+# # container's interfaces, not the host's) so the proxy container can reach
+# # it; never publish this port to the internet.
+# listen_address = "127.0.0.1"
+# port = 8765
+# # Canonical public base URL as clients reach it through the reverse proxy,
+# # e.g. https://promos.example.com . REQUIRED when enabled (must be HTTPS).
+# # The NIP-98 `u` tag is validated against this value; the request's Host and
+# # X-Forwarded-* headers are never trusted. It must match the mobile build's
+# # --dart-define=PROMOTIONS_API_URL byte for byte.
+# public_base_url = ""
+# # How often the background job reconciles LND payments, sweeps expired
+# # promotions and republishes the operator's Nostr event (seconds).
+# reconcile_interval_seconds = 30
+# # Price (sats) for a 1-day promotion.
+# price_1_day_sats = 2000
+# # Price (sats) for a 7-day promotion.
+# price_7_days_sats = 10000
+# # Price (sats) for a 30-day promotion. Also the base rate for custom
+# # durations (charged proportionally, rounded up).
+# price_30_days_sats = 30000

@@ -96,3 +96,26 @@ port = 50051
 enabled = true
 interval = 60
 watchdog_pubkey = ""
+
+# Marketplace paid listing promotions (Featured Listings slider). Opt-in,
+# disabled by default. The subsystem runs inside this daemon process and is
+# isolated from trading (own tables, own plain Lightning invoices, own HTTP
+# routes); it never touches orders, escrow, Cashu, chat or notifications.
+#
+# To enable: set enabled = true, set public_base_url to the HTTPS URL clients
+# reach through the reverse proxy (Traefik/Caddy), and route that hostname to
+# the daemon's promotion port. Do NOT publish the port to the internet.
+#
+# The mobile build must carry the SAME URL:
+#   --dart-define=PROMOTIONS_API_URL=https://<same host>
+# (NIP-98 signs the request URL; a mismatch is rejected with 401.)
+#
+# [marketplace_promotions]
+# enabled = false
+# listen_address = "127.0.0.1"
+# port = 8765
+# public_base_url = "https://promos.example.com"
+# reconcile_interval_seconds = 30
+# price_1_day_sats = 2000
+# price_7_days_sats = 10000
+# price_30_days_sats = 30000
