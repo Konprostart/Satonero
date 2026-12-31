@@ -1845,8 +1845,13 @@ async fn handler_claim_existing_listing(
     // Cryptographic authorship proof: kind 30019, exact d-tag, content type,
     // content.listingId == d-tag, valid event id + schnorr signature, and the
     // event author == the NIP-98 authenticated pubkey.
-    verify_listing_event(std::slice::from_ref(&event), &event_id, &listing_id, &pubkey)
-        .map_err(|e| (StatusCode::FORBIDDEN, e))?;
+    verify_listing_event(
+        std::slice::from_ref(&event),
+        &event_id,
+        &listing_id,
+        &pubkey,
+    )
+    .map_err(|e| (StatusCode::FORBIDDEN, e))?;
 
     let resp = register_listing_ownership_from_event(&state.pool, &listing_id, &pubkey, &event_id)
         .await
@@ -3576,7 +3581,6 @@ mod tests {
         );
     }
 
-
     // ── Lazy (claim-existing) ownership registration ───────────────────────
     //
     // The ordinary Nostr-native listing (local UUIDv4 id, signed kind 30019,
@@ -3650,11 +3654,15 @@ mod tests {
         // The attacker signs his own copy with the SAME listing id and tries
         // to register it: refused, the owner is recorded once.
         let copy = listing_event(&attacker, &listing, &listing);
-        let err =
-            register_listing_ownership_from_event(&pool, &listing, &attacker_hex, &hex_event_id(&copy))
-                .await
-                .err()
-                .unwrap();
+        let err = register_listing_ownership_from_event(
+            &pool,
+            &listing,
+            &attacker_hex,
+            &hex_event_id(&copy),
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(err.contains("already owned by another pubkey"), "{err}");
         let row = listing_owner(&pool, &listing).await.unwrap().unwrap();
         assert_eq!(row.owner_pubkey, owner_hex, "owner must never change");
@@ -3673,7 +3681,8 @@ mod tests {
         // event.pubkey == the NIP-98 pubkey.
         let ev = listing_event(&author, &listing, &listing);
         let ev_id = hex_event_id(&ev);
-        let checked = verify_listing_event(std::slice::from_ref(&ev), &ev_id, &listing, &caller_hex);
+        let checked =
+            verify_listing_event(std::slice::from_ref(&ev), &ev_id, &listing, &caller_hex);
         assert!(checked.is_err(), "a foreign author must be refused");
         // Nothing was registered.
         assert!(listing_owner(&pool, &listing).await.unwrap().is_none());
@@ -3689,7 +3698,10 @@ mod tests {
         // Tamper: present a different event id than the one in the event.
         let wrong_id = "0".repeat(64);
         let err = verify_listing_event(std::slice::from_ref(&ev), &wrong_id, &listing, &owner_hex);
-        assert!(err.is_err(), "an id that does not match the event is refused");
+        assert!(
+            err.is_err(),
+            "an id that does not match the event is refused"
+        );
     }
 
     #[tokio::test]
@@ -3713,7 +3725,10 @@ mod tests {
             &listing,
             &owner_hex,
         );
-        assert!(err.is_err(), "content.listingId must equal the d-tag suffix");
+        assert!(
+            err.is_err(),
+            "content.listingId must equal the d-tag suffix"
+        );
     }
 
     #[tokio::test]
@@ -3811,7 +3826,8 @@ mod tests {
 
         // Fire both registrations concurrently on the same listing id.
         let p1 = register_listing_ownership_from_event(&pool, &listing, &owner_hex, &owner_id);
-        let p2 = register_listing_ownership_from_event(&pool, &listing, &attacker_hex, &attacker_id);
+        let p2 =
+            register_listing_ownership_from_event(&pool, &listing, &attacker_hex, &attacker_id);
         let (r1, r2) = tokio::join!(p1, p2);
 
         let created = [r1, r2]
