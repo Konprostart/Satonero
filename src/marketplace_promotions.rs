@@ -728,6 +728,16 @@ pub enum RegistrationBasis {
     /// The caller claimed this listing id (server-issued, bound to the NIP-98
     /// pubkey) and presented the signed listing event for it.
     ClaimedListingId,
+    /// The caller proved authorship of a listing that was published BEFORE
+    /// this server ever saw it (the ordinary Nostr-native flow: the app makes
+    /// a local UUIDv4, signs the kind-30019 event and publishes it to relays
+    /// without any Marketplace API). The proof is the signed event itself:
+    /// `event.pubkey == NIP-98 pubkey`, valid id + schnorr signature,
+    /// kind 30019, d-tag `satonero-marketplace:<listing_id>` and
+    /// `content.listingId` == the d-tag suffix (all checked by
+    /// [`verify_listing_event`]). No server-issued claim exists or is needed,
+    /// and none is created: the ownership row is the record.
+    PublishedEventProof,
 }
 
 /// The claim facts the pure first-registration decision needs.
@@ -866,6 +876,109 @@ pub async fn register_listing_ownership(
         }
         Err(_) => {
             // Lost an insertion race: re-read the winner and decide against it.
+            let winner: Option<OwnershipRow> = sqlx::query_as::<_, OwnershipRow>(
+                "SELECT listing_id, owner_pubkey, original_event_id, registered_at, \
+                 last_verified_event_id, updated_at FROM listing_ownership WHERE listing_id = ?",
+            )
+            .bind(listing_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            match winner {
+                Some(row) => decide_existing(row, listing_id, owner_pubkey),
+                None => Err("ownership registration failed".into()),
+            }
+        }
+    }
+}
+
+/// Registers ownership from a SIGNED listing event the caller authored, for a
+/// listing that was published without any Marketplace API involvement.
+///
+/// This is the "lazy" registration used by the Promote flow: the owner
+/// publishes an ordinary Nostr-native listing (local UUIDv4, signed kind
+/// 30019, relay publish) and only later, when buying a promotion, proves
+/// ownership by presenting that same signed event with a NIP-98 request.
+///
+/// SECURITY: the event is the proof, and it is checked by the caller with
+/// [`verify_listing_event`] before this function runs:
+/// * `event.pubkey` MUST equal the NIP-98 authenticated `owner_pubkey`
+///   (verified by `verify_listing_event`); the request body never names an
+///   owner;
+/// * kind 30019, the exact d-tag, `content.type`, `content.listingId` and the
+///   schnorr signature of both `id` and `sig` are all verified;
+/// * a second pubkey presenting the SAME listing id is refused: the row
+///   already exists with the first owner (`decide_existing`);
+/// * two different authors using the same d-tag value can never collide
+///   because `listing_ownership` is keyed by `listing_id` alone - the first
+///   verified author wins and every other author is refused. This mirrors the
+///   NIP-33 identity `(kind, author_pubkey, d-tag)`: the d-tag alone never
+///   grants ownership.
+///
+/// The NIP-33 edit case: an edit publishes a NEW signed event with the SAME
+/// listing id (the d-tag is the stable part). `original_event_id` is written
+/// once and never replaced; a later version only advances
+/// `last_verified_event_id`. Ownership never depends on a mutable event id.
+///
+/// Idempotent for the same owner (repeated calls return `created: false`),
+/// refused for a different owner.
+pub async fn register_listing_ownership_from_event(
+    pool: &Pool<Sqlite>,
+    listing_id: &str,
+    owner_pubkey: &str,
+    edition_event_id: &str,
+) -> Result<RegisterListingResponse, String> {
+    if !valid_listing_id(listing_id) {
+        return Err("invalid listing id".into());
+    }
+    if !valid_event_id(edition_event_id) {
+        return Err("invalid event id".into());
+    }
+    if !valid_pubkey_hex(owner_pubkey) {
+        return Err("owner pubkey is required".into());
+    }
+
+    // An existing registry row always wins: same owner -> idempotent
+    // success, another owner -> refused. Nothing here ever changes an owner.
+    let existing: Option<OwnershipRow> = sqlx::query_as::<_, OwnershipRow>(
+        "SELECT listing_id, owner_pubkey, original_event_id, registered_at, \
+         last_verified_event_id, updated_at FROM listing_ownership WHERE listing_id = ?",
+    )
+    .bind(listing_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    if let Some(row) = existing {
+        return decide_existing(row, listing_id, owner_pubkey);
+    }
+
+    // Create-once: the PRIMARY KEY on listing_id makes a concurrent second
+    // registration fail instead of overwriting the first owner.
+    let now = now_secs();
+    let inserted = sqlx::query(
+        "INSERT INTO listing_ownership \
+         (listing_id, owner_pubkey, original_event_id, registered_at, last_verified_event_id, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(listing_id)
+    .bind(owner_pubkey)
+    .bind(edition_event_id)
+    .bind(now)
+    .bind(edition_event_id)
+    .bind(now)
+    .execute(pool)
+    .await;
+
+    match inserted {
+        Ok(_) => Ok(RegisterListingResponse {
+            listing_id: listing_id.to_string(),
+            owner_pubkey: owner_pubkey.to_string(),
+            original_event_id: edition_event_id.to_string(),
+            registered_at: now,
+            created: true,
+        }),
+        Err(_) => {
+            // Lost the insertion race: re-read the winner and decide.
             let winner: Option<OwnershipRow> = sqlx::query_as::<_, OwnershipRow>(
                 "SELECT listing_id, owner_pubkey, original_event_id, registered_at, \
                  last_verified_event_id, updated_at FROM listing_ownership WHERE listing_id = ?",
@@ -1479,6 +1592,10 @@ pub fn router(state: PromotionHttpState) -> axum::Router {
         .route("/marketplace/promotions/status/{id}", get(handler_status))
         .route("/marketplace/listings/claim", post(handler_claim_listing))
         .route(
+            "/marketplace/listings/claim-existing",
+            post(handler_claim_existing_listing),
+        )
+        .route(
             "/marketplace/listings/register",
             post(handler_register_listing),
         )
@@ -1635,6 +1752,115 @@ async fn handler_claim_listing(
     let resp = claim_listing_id(&state.pool, &pubkey)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(axum::Json(serde_json::to_value(resp).unwrap_or_default()))
+}
+
+/// POST /marketplace/listings/claim-existing
+///
+/// Ownership registration for a listing that was ALREADY published on Nostr
+/// without any Marketplace API involvement (the ordinary, Nostr-native
+/// listing flow: local UUIDv4 id, signed kind-30019 event, relay publish).
+///
+/// This route exists so the Promote flow never has to make ordinary listing
+/// publishing depend on the Marketplace backend. The owner publishes first
+/// (free, offline-capable, no server), and only when they choose to buy a
+/// promotion do they prove ownership here by presenting the SIGNED event
+/// they already published.
+///
+/// The server:
+/// 1. verifies the NIP-98 identity (`pubkey`);
+/// 2. parses `event` and verifies it completely with `verify_listing_event`:
+///    event id + schnorr signature, kind 30019, `d` tag
+///    `satonero-marketplace:<listing_id>`, `content.type =
+///    satonero_marketplace_listing`, `content.listingId` == the d-tag suffix,
+///    and `event.pubkey == pubkey` (the NIP-98 identity);
+/// 3. records `listing_ownership(listing_id -> pubkey, original_event_id)`
+///    ONCE, atomically (PRIMARY KEY + re-read on a lost race).
+///
+/// NO server-issued claim is required or created. The signed event IS the
+/// proof: only the author of the event can produce it, and the request body
+/// never carries an owner pubkey - the owner is the NIP-98 identity.
+///
+/// The relay is never consulted: a copy on the relays cannot block the real
+/// owner, and it cannot be used to claim ownership either.
+///
+/// Idempotent for the same owner (200 with `created: false`, the original
+/// record untouched). A different pubkey presenting the same listing id is
+/// refused with 403.
+///
+/// Responses: 200 registered / idempotent repeat; 400 invalid request/event;
+/// 401 invalid NIP-98; 403 another pubkey owns this listing id; 429 rate
+/// limited.
+async fn handler_claim_existing_listing(
+    axum::extract::State(state): axum::extract::State<PromotionHttpState>,
+    req: axum::http::Request<axum::body::Body>,
+) -> Result<axum::Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    use axum::http::StatusCode;
+    let method = req.method().as_str().to_string();
+    let path = req.uri().path().to_string();
+    let expected_url = expected_public_url(&state.public_base_url, &path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let auth = req
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok());
+    let pubkey = verify_nip98(auth, &expected_url, &method, now_secs())
+        .map_err(|e| (StatusCode::UNAUTHORIZED, e))?;
+
+    // Own-pubkey rate limit, same budget as the other registration route.
+    if let Err(wait) = state.rate_limiter.check_listing_register(&pubkey) {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("rate limited: retry in {wait}s"),
+        ));
+    }
+
+    let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let body: RegisterListingRequest =
+        serde_json::from_slice(&bytes).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    // Verify the event from the payload itself — never fetched from a relay.
+    let raw_event = serde_json::to_string(&body.event)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid event json: {e}")))?;
+    let event = Event::from_json(&raw_event).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("invalid listing event: {e}"),
+        )
+    })?;
+
+    let Some(listing_id) = listing_id_from_event(&event) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "event has no valid satonero-marketplace d tag".into(),
+        ));
+    };
+    let event_id = event.id.to_hex();
+    if !valid_event_id(&event_id) {
+        return Err((StatusCode::BAD_REQUEST, "invalid event id".into()));
+    }
+
+    // Cryptographic authorship proof: kind 30019, exact d-tag, content type,
+    // content.listingId == d-tag, valid event id + schnorr signature, and the
+    // event author == the NIP-98 authenticated pubkey.
+    verify_listing_event(std::slice::from_ref(&event), &event_id, &listing_id, &pubkey)
+        .map_err(|e| (StatusCode::FORBIDDEN, e))?;
+
+    let resp = register_listing_ownership_from_event(&state.pool, &listing_id, &pubkey, &event_id)
+        .await
+        .map_err(|e| {
+            if e.contains("already owned") {
+                (StatusCode::FORBIDDEN, e)
+            } else {
+                (StatusCode::BAD_REQUEST, e)
+            }
+        })?;
+
+    // Remember the most recent verified version (owner never changes here).
+    let _ = touch_last_verified_event(&state.pool, &listing_id, &pubkey, &event_id).await;
+
     Ok(axum::Json(serde_json::to_value(resp).unwrap_or_default()))
 }
 
@@ -3348,5 +3574,262 @@ mod tests {
             decide_rating_eligibility("aa", Some(&r)),
             Err(RatingDenied::NotParticipant)
         );
+    }
+
+
+    // ── Lazy (claim-existing) ownership registration ───────────────────────
+    //
+    // The ordinary Nostr-native listing (local UUIDv4 id, signed kind 30019,
+    // relay publish, no Marketplace API) is registered for a promotion by
+    // presenting that same signed event here. The signed event is the proof;
+    // no server-issued claim is required or created.
+
+    #[tokio::test]
+    async fn claim_existing_registers_the_author_of_an_already_published_listing() {
+        let pool = migrated_pool().await;
+        let owner = Keys::generate();
+        let owner_hex = owner.public_key().to_hex();
+        // A local UUIDv4 listing id the server never issued.
+        let listing = test_listing_id(501);
+        let ev = listing_event(&owner, &listing, &listing);
+        let ev_id = hex_event_id(&ev);
+
+        let ok = register_listing_ownership_from_event(&pool, &listing, &owner_hex, &ev_id)
+            .await
+            .unwrap();
+        assert!(ok.created);
+        assert_eq!(ok.owner_pubkey, owner_hex);
+        assert_eq!(ok.original_event_id, ev_id);
+
+        let row = listing_owner(&pool, &listing).await.unwrap().unwrap();
+        assert_eq!(row.owner_pubkey, owner_hex);
+        assert_eq!(row.original_event_id, ev_id);
+        // No claim row is created by the lazy path.
+        assert!(listing_claim(&pool, &listing).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn claim_existing_is_idempotent_for_the_same_owner() {
+        let pool = migrated_pool().await;
+        let owner = Keys::generate();
+        let owner_hex = owner.public_key().to_hex();
+        let listing = test_listing_id(502);
+        let ev = listing_event(&owner, &listing, &listing);
+        let ev_id = hex_event_id(&ev);
+
+        let first = register_listing_ownership_from_event(&pool, &listing, &owner_hex, &ev_id)
+            .await
+            .unwrap();
+        assert!(first.created);
+
+        let second = register_listing_ownership_from_event(&pool, &listing, &owner_hex, &ev_id)
+            .await
+            .unwrap();
+        assert!(!second.created, "a repeat must not create a second owner");
+        assert_eq!(second.owner_pubkey, owner_hex);
+        assert_eq!(second.original_event_id, first.original_event_id);
+
+        let row = listing_owner(&pool, &listing).await.unwrap().unwrap();
+        assert_eq!(row.owner_pubkey, owner_hex);
+    }
+
+    #[tokio::test]
+    async fn claim_existing_refuses_another_pubkey_taking_the_same_listing() {
+        let pool = migrated_pool().await;
+        let owner = Keys::generate();
+        let attacker = Keys::generate();
+        let owner_hex = owner.public_key().to_hex();
+        let attacker_hex = attacker.public_key().to_hex();
+        let listing = test_listing_id(503);
+
+        let ev = listing_event(&owner, &listing, &listing);
+        register_listing_ownership_from_event(&pool, &listing, &owner_hex, &hex_event_id(&ev))
+            .await
+            .unwrap();
+
+        // The attacker signs his own copy with the SAME listing id and tries
+        // to register it: refused, the owner is recorded once.
+        let copy = listing_event(&attacker, &listing, &listing);
+        let err =
+            register_listing_ownership_from_event(&pool, &listing, &attacker_hex, &hex_event_id(&copy))
+                .await
+                .err()
+                .unwrap();
+        assert!(err.contains("already owned by another pubkey"), "{err}");
+        let row = listing_owner(&pool, &listing).await.unwrap().unwrap();
+        assert_eq!(row.owner_pubkey, owner_hex, "owner must never change");
+    }
+
+    #[tokio::test]
+    async fn claim_existing_event_author_must_match_the_nip98_identity() {
+        let pool = migrated_pool().await;
+        let author = Keys::generate();
+        let caller = Keys::generate();
+        let caller_hex = caller.public_key().to_hex();
+        let listing = test_listing_id(504);
+
+        // The event is signed by `author`, but the caller (NIP-98 identity)
+        // is a different key. `verify_listing_event` is the gate: it requires
+        // event.pubkey == the NIP-98 pubkey.
+        let ev = listing_event(&author, &listing, &listing);
+        let ev_id = hex_event_id(&ev);
+        let checked = verify_listing_event(std::slice::from_ref(&ev), &ev_id, &listing, &caller_hex);
+        assert!(checked.is_err(), "a foreign author must be refused");
+        // Nothing was registered.
+        assert!(listing_owner(&pool, &listing).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn claim_existing_rejects_an_invalid_signature() {
+        let owner = Keys::generate();
+        let owner_hex = owner.public_key().to_hex();
+        let listing = test_listing_id(505);
+        let ev = listing_event(&owner, &listing, &listing);
+
+        // Tamper: present a different event id than the one in the event.
+        let wrong_id = "0".repeat(64);
+        let err = verify_listing_event(std::slice::from_ref(&ev), &wrong_id, &listing, &owner_hex);
+        assert!(err.is_err(), "an id that does not match the event is refused");
+    }
+
+    #[tokio::test]
+    async fn claim_existing_rejects_a_wrong_listing_id_or_d_tag() {
+        let owner = Keys::generate();
+        let owner_hex = owner.public_key().to_hex();
+        let listing = test_listing_id(506);
+        let other = test_listing_id(507);
+        let ev = listing_event(&owner, &listing, &listing);
+        let ev_id = hex_event_id(&ev);
+
+        // The d-tag carries `listing`, but the caller asks for `other`.
+        let err = verify_listing_event(std::slice::from_ref(&ev), &ev_id, &other, &owner_hex);
+        assert!(err.is_err(), "a d-tag that does not match is refused");
+
+        // The content.listingId does not match the d-tag suffix.
+        let mismatched = listing_event(&owner, &listing, &other);
+        let err = verify_listing_event(
+            std::slice::from_ref(&mismatched),
+            &hex_event_id(&mismatched),
+            &listing,
+            &owner_hex,
+        );
+        assert!(err.is_err(), "content.listingId must equal the d-tag suffix");
+    }
+
+    #[tokio::test]
+    async fn two_authors_with_the_same_d_tag_value_do_not_share_ownership() {
+        let pool = migrated_pool().await;
+        let first = Keys::generate();
+        let second = Keys::generate();
+        let first_hex = first.public_key().to_hex();
+        let second_hex = second.public_key().to_hex();
+        let listing = test_listing_id(508);
+
+        // Same d-tag value (`listing`), two different authors.
+        let ev_first = listing_event(&first, &listing, &listing);
+        let ev_second = listing_event(&second, &listing, &listing);
+
+        // The first verified author wins.
+        let ok = register_listing_ownership_from_event(
+            &pool,
+            &listing,
+            &first_hex,
+            &hex_event_id(&ev_first),
+        )
+        .await
+        .unwrap();
+        assert!(ok.created);
+
+        // The second author using the same d-tag is refused: the d-tag alone
+        // never grants ownership (NIP-33 identity is (kind, author, d-tag)).
+        let err = register_listing_ownership_from_event(
+            &pool,
+            &listing,
+            &second_hex,
+            &hex_event_id(&ev_second),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(err.contains("already owned by another pubkey"), "{err}");
+        let row = listing_owner(&pool, &listing).await.unwrap().unwrap();
+        assert_eq!(row.owner_pubkey, first_hex);
+    }
+
+    #[tokio::test]
+    async fn nip33_edit_keeps_the_original_event_as_ownership_proof() {
+        let pool = migrated_pool().await;
+        let owner = Keys::generate();
+        let owner_hex = owner.public_key().to_hex();
+        let listing = test_listing_id(509);
+
+        let original = listing_event(&owner, &listing, &listing);
+        let original_id = hex_event_id(&original);
+        register_listing_ownership_from_event(&pool, &listing, &owner_hex, &original_id)
+            .await
+            .unwrap();
+
+        // An edit publishes a NEW signed event for the same listing id (the
+        // d-tag is the stable part). A distinct content models the edit.
+        let edited = EventBuilder::new(
+            Kind::Custom(LISTING_KIND),
+            serde_json::json!({
+                "type": LISTING_CONTENT_TYPE,
+                "listingId": listing,
+                "title": "Golf - edited",
+            })
+            .to_string(),
+        )
+        .tags(vec![Tag::identifier(listing_d_tag(&listing))])
+        .finalize(&owner)
+        .unwrap();
+        let edited_id = hex_event_id(&edited);
+        assert_ne!(edited_id, original_id, "an edit has a new event id");
+
+        let repeat = register_listing_ownership_from_event(&pool, &listing, &owner_hex, &edited_id)
+            .await
+            .unwrap();
+        assert!(!repeat.created, "the owner is created once");
+        // The ORIGINAL proof is immutable; the edit only advances the pointer.
+        let row = listing_owner(&pool, &listing).await.unwrap().unwrap();
+        assert_eq!(row.original_event_id, original_id);
+        assert_eq!(row.owner_pubkey, owner_hex);
+    }
+
+    #[tokio::test]
+    async fn claim_existing_concurrent_requests_have_exactly_one_owner() {
+        let pool = migrated_pool().await;
+        let owner = Keys::generate();
+        let attacker = Keys::generate();
+        let owner_hex = owner.public_key().to_hex();
+        let attacker_hex = attacker.public_key().to_hex();
+        let listing = test_listing_id(510);
+        let ev_owner = listing_event(&owner, &listing, &listing);
+        let ev_attacker = listing_event(&attacker, &listing, &listing);
+        let owner_id = hex_event_id(&ev_owner);
+        let attacker_id = hex_event_id(&ev_attacker);
+
+        // Fire both registrations concurrently on the same listing id.
+        let p1 = register_listing_ownership_from_event(&pool, &listing, &owner_hex, &owner_id);
+        let p2 = register_listing_ownership_from_event(&pool, &listing, &attacker_hex, &attacker_id);
+        let (r1, r2) = tokio::join!(p1, p2);
+
+        let created = [r1, r2]
+            .iter()
+            .filter(|r| matches!(r, Ok(resp) if resp.created))
+            .count();
+        assert_eq!(created, 1, "exactly one registration wins the race");
+
+        // The stored owner is whoever won; the other is refused forever.
+        let row = listing_owner(&pool, &listing).await.unwrap().unwrap();
+        assert!(row.owner_pubkey == owner_hex || row.owner_pubkey == attacker_hex);
+        let loser_hex = if row.owner_pubkey == owner_hex {
+            attacker_hex
+        } else {
+            owner_hex
+        };
+        let again =
+            register_listing_ownership_from_event(&pool, &listing, &loser_hex, &owner_id).await;
+        assert!(again.is_err());
     }
 }

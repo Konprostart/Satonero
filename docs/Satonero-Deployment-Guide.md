@@ -375,6 +375,120 @@ port = 50051
 
 ---
 
+## 6.5 Marketplace promotions (paid Featured Listings) — optional
+
+Paid listings are an **optional, opt-in** subsystem that runs **inside this
+same daemon process**. It is isolated from trading: its own tables
+(`listing_promotions`, `listing_ownership`, `listing_claims`), its own plain
+(non-hold) Lightning invoices on the node, its own HTTP routes. It never
+touches orders, escrow, Cashu, chat or notifications.
+
+When `[marketplace_promotions]` is absent or `enabled = false` the subsystem is
+completely inert: no HTTP listener, no scheduler job, no Nostr event. A daemon
+upgrade alone changes nothing until the operator enables it.
+
+### What it does
+
+1. The seller publishes an ordinary Nostr-native listing (local UUIDv4 id,
+   signed kind 30019, relay) — **no Marketplace API is involved in listing
+   publishing**.
+2. Choosing "Promote listing", the app proves ownership of that
+   already-published listing by sending the **signed kind-30019 event** with a
+   NIP-98 request to `POST /marketplace/listings/claim-existing`. The signed
+   event is the proof; no server-issued claim is required.
+3. `POST /marketplace/promotions/invoice` (NIP-98) creates a Lightning invoice
+   for the server-side price for the chosen duration.
+4. The seller pays with their NWC wallet. The background job polls LND; when
+   the invoice is **SETTLED** the promotion becomes `active` (idempotent by
+   payment hash) and the operator-signed kind-30078 event is republished.
+5. The app shows the listing in the Featured slider while the promotion is
+   active and unexpired; expired promotions are swept and disappear.
+
+### Configuration
+
+```toml
+[marketplace_promotions]
+enabled = false                  # default; set true to activate
+listen_address = "127.0.0.1"     # see "Reverse proxy" below
+port = 8765
+public_base_url = "https://promos.example.com"   # REQUIRED when enabled
+reconcile_interval_seconds = 30
+price_1_day_sats = 2000
+price_7_days_sats = 10000
+price_30_days_sats = 30000
+```
+
+`public_base_url` must be the **HTTPS URL clients reach through the reverse
+proxy**. NIP-98 signs the request URL and the daemon validates the `u` tag
+against this value; the request's `Host` and `X-Forwarded-*` headers are never
+trusted. It must match the mobile build's
+`--dart-define=PROMOTIONS_API_URL` **byte for byte**.
+
+### Reverse proxy and networking
+
+The promotion API must be reached over HTTPS through the existing reverse
+proxy (Traefik on Coolify, or Caddy). **Never publish port 8765 to the
+internet.**
+
+Inside a container, `127.0.0.1` is the container's own loopback: the reverse
+proxy *container* cannot reach it. Bind the daemon to the container interface
+(`listen_address = "0.0.0.0"`) and expose the port **only on the internal
+Docker network** (not `ports:`, but `expose:`), then let the proxy route the
+hostname to it. Example Traefik labels on the daemon service:
+
+```yaml
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.satonero-promotions.rule=Host(`promos.example.com`)
+      - traefik.http.routers.satonero-promotions.entrypoints=websecure
+      - traefik.http.routers.satonero-promotions.tls.certresolver=letsencrypt
+      - traefik.http.services.satonero-promotions.loadbalancer.server.port=8765
+```
+
+The daemon service must be on the same Docker network the proxy uses. Do not
+add `ports:` for 8765.
+
+### Database migrations
+
+The promotion tables are aditive `CREATE TABLE IF NOT EXISTS` migrations run
+automatically at daemon start by `sqlx::migrate!()`. They do not alter or drop
+any trading table. As with any upgrade, back up the SQLite database first and
+verify the migrations on a **copy** before restarting production:
+
+```bash
+sqlite3 mostro.db ".backup '/tmp/mostro-copy.db'"
+cp /tmp/mostro-copy.db /tmp/test.db
+DATABASE_URL=sqlite:/tmp/test.db sqlx migrate run --source ./migrations
+sqlite3 /tmp/test.db "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'listing_%';"
+```
+
+### Activating safely
+
+Enable in two steps so trading is never at risk:
+
+1. Deploy the daemon with `[marketplace_promotions].enabled = false`, restart,
+   confirm trading works.
+2. Set `enabled = true` (with `public_base_url` and the proxy route in place),
+   restart.
+
+Do not restart while active hold invoices, pending payouts or active orders
+could be disrupted — schedule it for a quiet period.
+
+### Verification after activation
+
+```bash
+# internal (from the container/host network)
+curl -sS http://127.0.0.1:8765/marketplace/promotions/packages
+# public, through the reverse proxy (must be 200)
+curl -sS https://promos.example.com/marketplace/promotions/packages
+```
+
+`GET /marketplace/promotions/packages` returns the authoritative package
+prices. A 401 on a NIP-98 request means `public_base_url` and the client's
+`PROMOTIONS_API_URL` differ.
+
+---
+
 ## 7. Security and operations (checklist)
 
 - **Back up the `nsec`** off the server (password manager). Losing the nsec = losing the node identity.
